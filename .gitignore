@@ -18,3 +18,10 @@ venv/
 
 # Прочее
 .DS_Store
+
+# Локальные базы старых версий
+/bot.db
+/bot.db-journal
+/bot.db-shm
+/bot.db-wal
+/chroma_db/
