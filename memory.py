@@ -39,7 +39,7 @@ def _classify_tag_sync(text: str) -> str:
     )
     try:
         response = client.models.generate_content(
-            model="gemini-flash-lite-latest",
+            model="gemini-3.1-flash-lite",
             contents=[prompt],
         )
         guess = response.text.strip().lower()
