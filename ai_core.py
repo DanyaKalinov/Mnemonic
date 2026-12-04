@@ -76,7 +76,7 @@ async def get_ai_response(user_id: int, user_question: str) -> str:
         # чтобы не подвешивать event loop бота на время ответа Gemini
         response = await asyncio.to_thread(
             client.models.generate_content,
-            model="gemini-flash-lite-latest",
+            model="gemini-3.1-flash-lite",
             contents=contents,
             # Роль Евы и факты о пользователе — в системной инструкции, отдельно от диалога
             config=types.GenerateContentConfig(system_instruction=system_prompt),
@@ -98,7 +98,7 @@ async def describe_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> s
     try:
         response = await asyncio.to_thread(
             client.models.generate_content,
-            model="gemini-flash-lite-latest",
+            model="gemini-3.1-flash-lite",
             contents=[
                 types.Content(
                     role="user",
@@ -147,7 +147,7 @@ async def summarize_for_digest(entries: list[dict], today_str: str) -> str:
     try:
         response = await asyncio.to_thread(
             client.models.generate_content,
-            model="gemini-flash-lite-latest",
+            model="gemini-3.1-flash-lite",
             contents=[prompt],
         )
         return response.text
@@ -251,7 +251,7 @@ async def interpret_eva_command(text: str) -> dict:
     try:
         response = await asyncio.to_thread(
             client.models.generate_content,
-            model="gemini-flash-lite-latest",
+            model="gemini-3.1-flash-lite",
             contents=[prompt],
         )
         raw = response.text.strip()
@@ -341,7 +341,7 @@ async def ask_web(query: str) -> str:
     try:
         response = await asyncio.to_thread(
             client.models.generate_content,
-            model="gemini-flash-lite-latest",
+            model="gemini-3.1-flash-lite",
             contents=[prompt],
         )
         return response.text or "Нашёл результаты поиска, но не смог сформулировать ответ."
@@ -404,7 +404,7 @@ async def normalize_reminder_text(raw: str) -> str:
     )
     try:
         response = await asyncio.to_thread(
-            client.models.generate_content, model="gemini-flash-lite-latest", contents=[prompt]
+            client.models.generate_content, model="gemini-3.1-flash-lite", contents=[prompt]
         )
         return (response.text or "").strip() or raw.strip()
     except Exception:
