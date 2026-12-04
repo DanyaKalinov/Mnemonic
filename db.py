@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import asyncpg
@@ -693,28 +694,66 @@ async def create_chat_history_table_if_not_exists() -> None:
             ON chat_messages (user_id, created_at DESC)
             """
         )
-        # id сообщения в Telegram: нужен, чтобы при «Забыть» / «/clear» убрать
-        # сообщение и из чата Telegram, а не только из базы
+        # Telegram выдаёт идентификаторы сообщений отдельно для каждого чата.
         await conn.execute(
-            "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS tg_message_id BIGINT"
+            """
+            ALTER TABLE chat_messages
+                ADD COLUMN IF NOT EXISTS tg_message_id BIGINT,
+                ADD COLUMN IF NOT EXISTS tg_chat_id BIGINT,
+                ADD COLUMN IF NOT EXISTS memory_id BIGINT
+            """
         )
+
+
+async def _insert_chat_message(
+    conn: asyncpg.Connection, user_id: int, role: str, text: str,
+    tg_message_id: Optional[int], tg_chat_id: Optional[int],
+    memory_id: Optional[int] = None,
+) -> int:
+    return await conn.fetchval(
+        """
+        INSERT INTO chat_messages (user_id, role, text, tg_message_id, tg_chat_id, memory_id)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id
+        """,
+        user_id, role, text, tg_message_id, tg_chat_id, memory_id,
+    )
 
 
 async def add_chat_message(
     user_id: int, role: str, text: str, tg_message_id: Optional[int] = None
 ) -> int:
-    """Сохраняет одно сообщение диалога: role — 'user' или 'assistant'.
-    Возвращает id строки (нужен для кнопки «Забыть»)."""
+    """Сохраняет реплику агента. Переданные Telegram ID относятся к личному чату."""
     async with get_pool().acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO chat_messages (user_id, role, text, tg_message_id)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id
-            """,
-            user_id, role, text, tg_message_id,
+        return await _insert_chat_message(
+            conn, user_id, role, text, tg_message_id,
+            user_id if tg_message_id is not None else None,
         )
-    return row["id"]
+
+
+async def add_chat_exchange(
+    user_id: int, user_text: str, assistant_text: str, tg_chat_id: int,
+    user_tg_message_id: int, assistant_tg_message_id: int,
+    embedding: list[float], tag: str,
+) -> tuple[int, int]:
+    """Сохраняет обе реплики и запись памяти одной транзакцией."""
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            memory_id = await conn.fetchval(
+                """
+                INSERT INTO memories (user_id, text, embedding, tag)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id
+                """,
+                user_id, user_text, embedding, tag,
+            )
+            user_row_id = await _insert_chat_message(
+                conn, user_id, "user", user_text, user_tg_message_id, tg_chat_id, memory_id
+            )
+            assistant_row_id = await _insert_chat_message(
+                conn, user_id, "assistant", assistant_text, assistant_tg_message_id, tg_chat_id
+            )
+    return user_row_id, assistant_row_id
 
 
 async def get_recent_chat_messages(user_id: int, limit: int = 15) -> list[dict]:
@@ -763,33 +802,51 @@ async def get_chat_messages_with_ids(user_id: int, limit: int = 100) -> list[dic
     ]
 
 
-async def delete_chat_messages(user_id: int, ids: list[int]) -> list[int]:
-    """Удаляет реплики по id, только принадлежащие этому пользователю.
-    Возвращает id сообщений Telegram (где они известны), чтобы удалить их и из чата."""
-    if not ids:
-        return []
+@dataclass(frozen=True)
+class ChatDeletion:
+    message_ids: list[int]
+    telegram_ids: list[int]
+    memories_deleted: int
+
+
+async def delete_dialog_data(user_id: int, ids: Optional[list[int]] = None) -> ChatDeletion:
+    """Удаляет выбранные реплики и их память. Без списка стирает и всю память."""
     async with get_pool().acquire() as conn:
-        rows = await conn.fetch(
+        result = await conn.fetchrow(
             """
-            DELETE FROM chat_messages
-            WHERE user_id = $1 AND id = ANY($2::bigint[])
-            RETURNING tg_message_id
+            WITH deleted_messages AS (
+                DELETE FROM chat_messages
+                WHERE user_id = $1 AND ($2::bigint[] IS NULL OR id = ANY($2))
+                RETURNING id, memory_id, tg_chat_id, tg_message_id, created_at
+            ), deleted_memories AS (
+                DELETE FROM memories
+                WHERE user_id = $1
+                  AND ($2::bigint[] IS NULL OR id IN (SELECT memory_id FROM deleted_messages))
+                RETURNING id
+            )
+            SELECT
+                ARRAY(SELECT id FROM deleted_messages ORDER BY id) AS message_ids,
+                ARRAY(
+                    SELECT DISTINCT tg_message_id
+                    FROM deleted_messages
+                    WHERE tg_chat_id = $1 AND tg_message_id IS NOT NULL
+                      AND created_at > now() - INTERVAL '48 hours'
+                    ORDER BY tg_message_id
+                ) AS telegram_ids,
+                (SELECT count(*) FROM deleted_memories) AS memories_deleted
             """,
             user_id, ids,
         )
-    return [r["tg_message_id"] for r in rows if r["tg_message_id"] is not None]
+    return ChatDeletion(
+        result["message_ids"], result["telegram_ids"], result["memories_deleted"]
+    )
 
 
-async def clear_chat_history(user_id: int) -> tuple[int, list[int]]:
-    """Стирает всю историю диалога пользователя.
-    Возвращает (сколько реплик удалено, id сообщений Telegram для удаления из чата)."""
-    async with get_pool().acquire() as conn:
-        rows = await conn.fetch(
-            "DELETE FROM chat_messages WHERE user_id = $1 RETURNING tg_message_id",
-            user_id,
-        )
-    tg_ids = [r["tg_message_id"] for r in rows if r["tg_message_id"] is not None]
-    return len(rows), tg_ids
+async def delete_chat_messages(user_id: int, ids: list[int]) -> list[int]:
+    """Совместимый ответ для агента. Возвращает удаляемые сообщения личного чата."""
+    if not ids:
+        return []
+    return (await delete_dialog_data(user_id, ids)).telegram_ids
 
 
 # ----- Состояния FSM (aiogram) -----
