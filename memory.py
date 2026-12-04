@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from db import get_pool
+from db import add_chat_exchange, get_pool
 
 load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
@@ -66,6 +66,18 @@ async def add_memory(user_id: int, text: str, tag: str | None = None) -> None:
             user_id, text, embedding, tag,
         )
     print(f"✅ Память сохранена (user {user_id}, тег: {tag}): {text[:50]}...")
+
+
+async def save_chat_exchange(
+    user_id: int, user_text: str, assistant_text: str, tg_chat_id: int,
+    user_tg_message_id: int, assistant_tg_message_id: int,
+) -> tuple[int, int]:
+    embedding = await asyncio.to_thread(_get_embedding_sync, user_text)
+    tag = await asyncio.to_thread(_classify_tag_sync, user_text)
+    return await add_chat_exchange(
+        user_id, user_text, assistant_text, tg_chat_id,
+        user_tg_message_id, assistant_tg_message_id, embedding, tag,
+    )
 
 
 async def search_memory(user_id: int, query: str, k: int = 3) -> list[str]:
