@@ -30,7 +30,7 @@ import json
 from typing import Optional
 
 from aiogram import Bot
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, Message
 from aiohttp import web, WSMsgType
 
 from config import EVA_AGENT_SECRET
@@ -252,12 +252,14 @@ async def _handle_voice_command_message(data: dict, bot: Bot, agent_id: str) -> 
     from eva_engine import process_eva_command
     from eva_agent_registry import speak_to_owner
 
-    async def _reply(text: str) -> None:
+    async def _reply(text: str) -> Optional[Message]:
         # Для голоса — сразу и в Telegram (для истории), и озвучиваем на ПК
+        sent = None
         try:
-            await bot.send_message(owner_id, text)
+            sent = await bot.send_message(owner_id, text)
         except Exception as e:
             print(f"⚠️ Не удалось отправить голосовой ответ в Telegram: {e}", flush=True)
         await speak_to_owner(owner_id, text)
+        return sent
 
     await process_eva_command(bot, owner_id, text, _reply, source="voice")

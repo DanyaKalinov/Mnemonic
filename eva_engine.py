@@ -22,14 +22,14 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 
 from ai_core import interpret_eva_command, ask_web, CHAT_HISTORY_LIMIT, CHAT_MESSAGE_MAX_CHARS
-from db import add_eva_command, add_chat_message, get_recent_chat_messages
+from db import add_eva_command, add_chat_exchange, add_chat_message, get_recent_chat_messages
 from eva_agent_registry import push_command_to_agents, get_user_agent, send_to_user_agent, speak_to_owner
 from eva_command_parser import parse_eva_command, split_into_subcommands
 import chat_state
 from chat_state import new_message_id, register_message
 from memory import search_memory
 
-ReplyFunc = Callable[[str], Awaitable[None]]
+ReplyFunc = Callable[[str], Awaitable[Optional[Message]]]
 
 # Каналы, в которых "говорим" с агентом.
 _ORIGIN_TELEGRAM = "telegram"
@@ -91,6 +91,11 @@ async def save_chat_message(
     except Exception as e:
         print(f"⚠️ Не удалось сохранить реплику в историю: {e}", flush=True)
         return None
+    await _notify_chat_message(user_id, row_id, role, text)
+    return row_id
+
+
+async def _notify_chat_message(user_id: int, row_id: int, role: str, text: str) -> None:
     # Окно приложения показывает диалог вживую: отправляем ему новую реплику вместе с id
     # (кнопка удаления в окне работает по этому id). Если агент не подключён —
     # send_to_user_agent просто вернёт False.
@@ -101,7 +106,38 @@ async def save_chat_message(
         "text": text,
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
-    return row_id
+
+
+async def _reply_with_offline_history(
+    user_id: int, user_text: str, answer: str, reply: ReplyFunc,
+    user_tg_message_id: Optional[int], *, prefix: str = "",
+) -> None:
+    sent = await reply(f"{prefix}{answer}")
+    if is_error_reply(answer) or not answer.strip() or not user_text.strip():
+        return
+
+    # Обработчик «Забыть» работает в личном чате владельца.
+    private_message = sent if sent is not None and sent.chat.id == user_id else None
+    try:
+        user_row_id, assistant_row_id = await add_chat_exchange(
+            user_id, user_text, answer,
+            tg_chat_id=user_id if private_message else None,
+            user_tg_message_id=user_tg_message_id if private_message else None,
+            assistant_tg_message_id=private_message.message_id if private_message else None,
+        )
+    except Exception as e:
+        print(f"⚠️ Не удалось сохранить офлайн-ответ в историю: {e}", flush=True)
+        return
+
+    await _notify_chat_message(user_id, user_row_id, "user", user_text)
+    await _notify_chat_message(user_id, assistant_row_id, "assistant", answer)
+    if private_message is not None:
+        try:
+            await private_message.edit_reply_markup(
+                reply_markup=build_forget_keyboard(user_row_id, assistant_row_id)
+            )
+        except Exception as e:
+            print(f"⚠️ Не удалось добавить кнопку «Забыть»: {e}", flush=True)
 
 
 async def relay_to_agent(
@@ -208,6 +244,8 @@ async def process_eva_command(
     command_text: str,
     reply: ReplyFunc,
     source: str = "telegram",
+    *,
+    user_tg_message_id: Optional[int] = None,
 ) -> None:
     """
     bot — экземпляр aiogram-бота (нужен для гарантированной отправки
@@ -216,14 +254,15 @@ async def process_eva_command(
     command_text — сырой текст команды (уже без "/eva " и т.п.).
     reply — функция немедленного текстового ответа туда, откуда пришла
         команда (message.answer для Telegram, либо обёртка над
-        bot.send_message для голоса).
+    bot.send_message для голоса). Возвращает сообщение Telegram, если отправлено.
+    user_tg_message_id — ID исходного сообщения в личном чате, если он известен.
     source — "telegram" или "voice". Для голоса неразрушительные действия
         уходят агенту с пометкой voice=True — агент дополнительно озвучит
         результат вслух через TTS, а не просто выполнит молча.
     """
     # Онлайн-ретрансляция: локальный мозг думает, сервер только передаёт.
     if is_agent_online(user_id):
-        await relay_to_agent(bot, user_id, command_text, reply, source)
+        await relay_to_agent(bot, user_id, command_text, reply, source, user_tg_message_id)
         return
 
     step_texts = split_into_subcommands(command_text)
@@ -250,11 +289,11 @@ async def process_eva_command(
             # Не команда агенту, а прямой вопрос к Gemini с доступом в
             # интернет — отвечаем сразу текстом, без похода на ПК.
             answer = await ask_web(params.get("query", step_text))
-            await reply(f"🌐 {answer}")
-            # Обмен репликами сохраняем в историю (без префикса «🌐»), ошибки — нет
-            if not is_error_reply(answer):
-                await save_chat_message(user_id, "user", step_text)
-                await save_chat_message(user_id, "assistant", answer)
+            # У нескольких шагов общий исходный запрос в Telegram.
+            step_tg_message_id = user_tg_message_id if len(step_texts) == 1 else None
+            await _reply_with_offline_history(
+                user_id, step_text, answer, reply, step_tg_message_id, prefix="🌐 ",
+            )
             answered_web = True
             continue
 
@@ -272,13 +311,9 @@ async def process_eva_command(
         # Не действие, а обычный вопрос — при офлайн агенте отвечает Gemini.
         from ai_core import get_ai_response
         answer = await get_ai_response(user_id, command_text)
-        await reply(answer)
         # Сохраняем ПОСЛЕ ответа: get_ai_response сам добавляет вопрос
         # к истории, иначе он попал бы в контекст дважды
-        # Сообщения об ошибке в историю не пишем
-        if not is_error_reply(answer):
-            await save_chat_message(user_id, "user", command_text)
-            await save_chat_message(user_id, "assistant", answer)
+        await _reply_with_offline_history(user_id, command_text, answer, reply, user_tg_message_id)
         return
 
     payload: dict = {"steps": steps} if len(steps) > 1 else dict(steps[0])

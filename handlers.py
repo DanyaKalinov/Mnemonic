@@ -18,8 +18,8 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-import PyPDF2
 from dotenv import load_dotenv
+from pypdf import PdfReader
 from timezonefinder import TimezoneFinder
 
 from config import ADMIN_ID
@@ -1102,7 +1102,10 @@ async def cmd_eva(message: Message):
         )
         return
 
-    await process_eva_command(message.bot, message.from_user.id, command_text, message.answer)
+    await process_eva_command(
+        message.bot, message.from_user.id, command_text, message.answer,
+        user_tg_message_id=message.message_id if message.chat.id == message.from_user.id else None,
+    )
 
 
 @router.callback_query(lambda c: c.data and (c.data.startswith("eva_confirm:") or c.data.startswith("eva_cancel:")))
@@ -1214,7 +1217,10 @@ async def handle_text(message: Message, state: FSMContext):
             return
         _, template = _DASHBOARD_INPUT[pending_input]
         command_text = template.format(input=message.text.strip())
-        await process_eva_command(message.bot, user_id, command_text, message.answer)
+        await process_eva_command(
+            message.bot, user_id, command_text, message.answer,
+            user_tg_message_id=message.message_id if message.chat.id == user_id else None,
+        )
         return
 
     if message.text.startswith('/'):
@@ -1314,14 +1320,9 @@ async def handle_pdf(message: Message):
     file_id = message.document.file_id
     file_name = message.document.file_name or "документ"
 
-    file = await message.bot.get_file(file_id)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-        await message.bot.download_file(file.file_path, tmp.name)
-        tmp_path = tmp.name
-
     def _extract_pdf_text(path: str) -> str:
         with open(path, "rb") as f:
-            reader = PyPDF2.PdfReader(f)
+            reader = PdfReader(f)
             text = ""
             for page in reader.pages:
                 page_text = page.extract_text()
@@ -1330,8 +1331,11 @@ async def handle_pdf(message: Message):
         return text
 
     try:
-        text = await asyncio.to_thread(_extract_pdf_text, tmp_path)
-        os.unlink(tmp_path)
+        file = await message.bot.get_file(file_id)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, "document.pdf")
+            await message.bot.download_file(file.file_path, tmp_path)
+            text = await asyncio.to_thread(_extract_pdf_text, tmp_path)
     except Exception as e:
         await message.answer("❌ Не удалось прочитать PDF.")
         print(f"PDF error: {e}")

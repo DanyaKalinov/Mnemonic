@@ -656,20 +656,6 @@ async def clear_completed_tasks(user_id: int) -> int:
     return int(result.split()[-1])
 
 
-async def get_pending_task_reminders() -> list[dict]:
-    """Возвращает все невыполненные задачи для отправки напоминаний."""
-    async with get_pool().acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT id, user_id, title, interval_minutes, created_at
-            FROM tasks
-            WHERE status = 'pending'
-            ORDER BY created_at
-            """
-        )
-    return [dict(row) for row in rows]
-
-
 # ----- История диалога (контекст для Gemini и локального мозга) -----
 async def create_chat_history_table_if_not_exists() -> None:
     """Создаёт таблицу chat_messages и индекс по (user_id, created_at). Идемпотентна."""
@@ -729,21 +715,23 @@ async def add_chat_message(
 
 
 async def add_chat_exchange(
-    user_id: int, user_text: str, assistant_text: str, tg_chat_id: int,
-    user_tg_message_id: int, assistant_tg_message_id: int,
-    embedding: list[float], tag: str,
+    user_id: int, user_text: str, assistant_text: str, tg_chat_id: Optional[int],
+    user_tg_message_id: Optional[int], assistant_tg_message_id: Optional[int],
+    embedding: Optional[list[float]] = None, tag: Optional[str] = None,
 ) -> tuple[int, int]:
-    """Сохраняет обе реплики и запись памяти одной транзакцией."""
+    """Сохраняет пару реплик и, если передан эмбеддинг, связанную память."""
     async with get_pool().acquire() as conn:
         async with conn.transaction():
-            memory_id = await conn.fetchval(
-                """
-                INSERT INTO memories (user_id, text, embedding, tag)
-                VALUES ($1, $2, $3, $4)
-                RETURNING id
-                """,
-                user_id, user_text, embedding, tag,
-            )
+            memory_id = None
+            if embedding is not None:
+                memory_id = await conn.fetchval(
+                    """
+                    INSERT INTO memories (user_id, text, embedding, tag)
+                    VALUES ($1, $2, $3, $4)
+                    RETURNING id
+                    """,
+                    user_id, user_text, embedding, tag,
+                )
             user_row_id = await _insert_chat_message(
                 conn, user_id, "user", user_text, user_tg_message_id, tg_chat_id, memory_id
             )

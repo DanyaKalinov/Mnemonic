@@ -3,7 +3,7 @@ aiohttp
 python-dotenv
 asyncpg
 pgvector
-PyPDF2
+pypdf
 google-genai
 requests
 dateparser
