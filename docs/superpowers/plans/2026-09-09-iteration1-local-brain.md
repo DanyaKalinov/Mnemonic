@@ -1,5 +1,7 @@
 # Итерация 1: локальный мозг на ПК владельца — план реализации
 
+> Архивный план. Упоминания Chroma описывают раннее состояние проекта. Сервер хранит память в PostgreSQL с pgvector.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Перевести владельца Евы на локальный мозг (Qwen2.5-VL 7B через Ollama): когда агент онлайн, чат/голос/приложение думают локально, облако (Gemini) остаётся только для напоминаний, офлайн-чата и облачных действий (память, интернет-сырьё).
