@@ -561,22 +561,11 @@ async def add_single_task(user_id: int, title: str) -> int:
     Номер = MAX(user_seq) + 1 (см. _next_user_seq), при пустом списке — 1.
     Возвращает user_seq (номер задачи для пользователя).
     """
-    async with get_pool().acquire() as conn:
-        async with conn.transaction():
-            user_seq = await _next_user_seq(conn, user_id)
-
-            # Вставляем задачу с полученным номером
-            await conn.execute(
-                """
-                INSERT INTO tasks (user_id, title, user_seq)
-                VALUES ($1, $2, $3)
-                """,
-                user_id, title, user_seq,
-            )
+    (user_seq,) = await add_tasks_batch(user_id, [title])
     return user_seq
 
 
-async def add_tasks_batch(user_id: int, tasks_titles: list[str], interval_minutes: int = 0) -> list[int]:
+async def add_tasks_batch(user_id: int, tasks_titles: list[str]) -> list[int]:
     """
     Массово добавляет список задач в одной транзакции.
     Номера идут подряд от MAX(user_seq) + 1 (см. _next_user_seq).
@@ -591,10 +580,10 @@ async def add_tasks_batch(user_id: int, tasks_titles: list[str], interval_minute
                 # Вставляем задачу с полученным номером
                 await conn.execute(
                     """
-                    INSERT INTO tasks (user_id, title, interval_minutes, user_seq)
-                    VALUES ($1, $2, $3, $4)
+                    INSERT INTO tasks (user_id, title, user_seq)
+                    VALUES ($1, $2, $3)
                     """,
-                    user_id, title, interval_minutes, user_seq,
+                    user_id, title, user_seq,
                 )
                 inserted_seqs.append(user_seq)
             return inserted_seqs
@@ -605,7 +594,7 @@ async def get_user_tasks(user_id: int) -> list[dict]:
     async with get_pool().acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT id, user_id, title, status, interval_minutes, created_at, user_seq
+            SELECT id, user_id, title, status, created_at, user_seq
             FROM tasks
             WHERE user_id = $1
             ORDER BY created_at DESC

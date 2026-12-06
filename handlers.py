@@ -462,7 +462,7 @@ async def handle_task_input(message: Message, state: FSMContext):
     if "\n" in text:
         task_titles = [t.strip() for t in text.split("\n") if t.strip()]
         if task_titles:
-            await add_tasks_batch(user_id=user_id, tasks_titles=task_titles, interval_minutes=0)
+            await add_tasks_batch(user_id=user_id, tasks_titles=task_titles)
     else:
         await add_single_task(user_id=user_id, title=text)
 

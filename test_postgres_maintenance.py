@@ -61,6 +61,47 @@ async def postgres(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_interval_column", [False, True], ids=["current-schema", "legacy-schema"])
+async def test_task_creation_uses_existing_numbers_with_or_without_interval(postgres, legacy_interval_column):
+    await postgres.execute("""
+        CREATE TEMP TABLE tasks (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TIMESTAMPTZ DEFAULT now(),
+            user_seq INTEGER
+        );
+        INSERT INTO tasks (user_id, title, user_seq)
+        VALUES (11, 'Первая', 1), (11, 'Третья', 3), (22, 'Чужая задача', 20);
+    """)
+    if legacy_interval_column:
+        await postgres.execute("""
+            ALTER TABLE tasks ADD COLUMN interval_minutes INTEGER DEFAULT 0;
+            UPDATE tasks SET interval_minutes = 45 WHERE user_id = 11 AND user_seq = 1;
+        """)
+    await db.create_tasks_table_if_not_exists()
+    await postgres.execute("UPDATE task_counters SET last_seq = 9 WHERE user_id = 11")
+
+    assert await db.add_tasks_batch(user_id=11, tasks_titles=["Четвёртая", "Пятая"]) == [4, 5]
+    assert await db.add_single_task(user_id=33, title="Новый список") == 1
+    tasks = await db.get_user_tasks(user_id=11)
+    assert all("interval_minutes" not in task for task in tasks)
+    assert sorted((task["user_seq"], task["title"], task["status"]) for task in tasks) == [
+        (1, "Первая", "pending"),
+        (3, "Третья", "pending"),
+        (4, "Четвёртая", "pending"),
+        (5, "Пятая", "pending"),
+    ]
+    assert await postgres.fetchval("SELECT last_seq FROM task_counters WHERE user_id = 11") == 5
+    if legacy_interval_column:
+        intervals = await postgres.fetch("""
+            SELECT interval_minutes FROM tasks WHERE user_id = 11 ORDER BY user_seq
+        """)
+        assert [row["interval_minutes"] for row in intervals] == [45, 0, 0, 0]
+
+
+@pytest.mark.asyncio
 async def test_cleanup_commands_uses_status_and_last_update(postgres):
     await postgres.execute("""
         CREATE TEMP TABLE eva_commands (
