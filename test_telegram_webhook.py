@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -26,13 +27,43 @@ CALLBACK = {
 
 
 @asynccontextmanager
-async def webhook_client(dispatcher):
+async def webhook_client(dispatcher, *, session=None):
     app = web.Application()
     TelegramWebhookHandler(
-        dispatcher=dispatcher, bot=Bot(token="123456:test"), secret_token="test-secret",
+        dispatcher=dispatcher, bot=Bot(token="123456:test", session=session), secret_token="test-secret",
     ).register(app, path="/webhook")
     async with TestClient(TestServer(app)) as client:
         yield client
+
+
+@pytest.mark.asyncio
+async def test_webhook_dispatches_message_without_session_json_loader(monkeypatch):
+    claim = AsyncMock(return_value=True)
+    monkeypatch.setattr(telegram_webhook, "claim_telegram_webhook_update", claim)
+    handled = asyncio.Event()
+    dispatcher = Dispatcher()
+
+    @dispatcher.message()
+    async def on_message(message):
+        assert message.text == "/help"
+        handled.set()
+
+    payload = {
+        "update_id": 102,
+        "message": {
+            "message_id": 1,
+            "date": 1,
+            "chat": {"id": 11, "type": "private"},
+            "from": {"id": 11, "is_bot": False, "first_name": "Test"},
+            "text": "/help",
+        },
+    }
+    async with webhook_client(dispatcher, session=AiohttpSession(json_loads=None)) as client:
+        response = await client.post("/webhook", json=payload, headers=SECRET_HEADER)
+        assert response.status == 200 and await response.json() == {}
+        await asyncio.wait_for(handled.wait(), timeout=2)
+
+    claim.assert_awaited_once_with(123456, 102)
 
 
 @pytest.mark.asyncio

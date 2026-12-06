@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 
 from aiogram import Bot
@@ -20,7 +21,7 @@ class TelegramWebhookHandler(SimpleRequestHandler):
     async def _handle_request_background(self, bot: Bot, request: web.Request) -> web.Response:
         # SimpleRequestHandler уже проверил секрет вебхука.
         try:
-            payload = await request.json(loads=bot.session.json_loads)
+            payload = json.loads((await request.read()).decode("utf-8"))
             update = Update.model_validate(payload, context={"bot": bot})
             update_id = payload["update_id"]
             if type(update_id) is not int or not 0 < update_id < 2**63:
@@ -39,7 +40,7 @@ class TelegramWebhookHandler(SimpleRequestHandler):
             task = asyncio.create_task(self._dispatch_update(bot, update))
             self._background_feed_update_tasks.add(task)
             task.add_done_callback(self._background_feed_update_tasks.discard)
-        return web.json_response({}, dumps=bot.session.json_dumps)
+        return web.json_response({})
 
     async def _dispatch_update(self, bot: Bot, update: Update) -> None:
         try:
