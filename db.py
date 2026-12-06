@@ -40,6 +40,7 @@ async def init_db() -> None:
     await create_chat_history_table_if_not_exists()
     # Таблица состояний FSM: создание задач и т.д. переживают деплой
     await create_fsm_table_if_not_exists()
+    await cleanup_fsm_states()
 
 
 async def close_db() -> None:
@@ -846,11 +847,11 @@ async def delete_chat_messages(user_id: int, ids: list[int]) -> list[int]:
 
 
 # ----- Состояния FSM (aiogram) -----
-FSM_STALE_DAYS = 7  # записи старше этого срока удаляются при старте бота
+FSM_STALE_DAYS = 7
 
 
 async def create_fsm_table_if_not_exists() -> None:
-    """Создаёт таблицу fsm_states и удаляет давно брошенные диалоги. Идемпотентна."""
+    """Создаёт таблицу состояний FSM, если её ещё нет."""
     async with get_pool().acquire() as conn:
         await conn.execute(
             """
@@ -861,11 +862,6 @@ async def create_fsm_table_if_not_exists() -> None:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
             """
-        )
-        # Пользователь начал диалог и ушёл — такие записи со временем не нужны
-        await conn.execute(
-            "DELETE FROM fsm_states WHERE updated_at < now() - make_interval(days => $1)",
-            FSM_STALE_DAYS,
         )
 
 
@@ -971,5 +967,15 @@ async def cleanup_chat_messages() -> int:
             )
             """,
             CHAT_MESSAGES_KEEP_PER_USER,
+        )
+    return int(result.split()[-1])
+
+
+async def cleanup_fsm_states() -> int:
+    """Удаляет неактивные состояния FSM и возвращает число удалённых записей."""
+    async with get_pool().acquire() as conn:
+        result = await conn.execute(
+            "DELETE FROM fsm_states WHERE updated_at < now() - make_interval(days => $1)",
+            FSM_STALE_DAYS,
         )
     return int(result.split()[-1])

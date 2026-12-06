@@ -161,7 +161,7 @@ async def test_fsm_state_and_data_survive_a_new_storage_instance(postgres):
 
 
 @pytest.mark.asyncio
-async def test_fsm_startup_prunes_only_states_older_than_seven_days(postgres):
+async def test_cleanup_fsm_states_prunes_only_states_older_than_seven_days(postgres):
     await db.create_fsm_table_if_not_exists()
     await postgres.execute("""
         INSERT INTO fsm_states (state_key, state, updated_at) VALUES
@@ -170,10 +170,27 @@ async def test_fsm_startup_prunes_only_states_older_than_seven_days(postgres):
             ('new', 'waiting', now() - interval '1 day')
     """)
 
-    await db.create_fsm_table_if_not_exists()
+    assert await db.cleanup_fsm_states() == 1
 
     rows = await postgres.fetch("SELECT state_key FROM fsm_states ORDER BY state_key")
     assert [row["state_key"] for row in rows] == ["boundary", "new"]
+    assert await db.cleanup_fsm_states() == 0
+
+
+@pytest.mark.asyncio
+async def test_db_startup_also_cleans_old_fsm_states(postgres, monkeypatch):
+    await db.create_fsm_table_if_not_exists()
+    await postgres.execute("""
+        INSERT INTO fsm_states (state_key, state, updated_at)
+        VALUES ('old', 'waiting', now() - interval '8 days')
+    """)
+    monkeypatch.setattr(db, "DATABASE_URL", "postgresql://test@127.0.0.1/test")
+    monkeypatch.setattr(db.asyncpg, "create_pool", AsyncMock(return_value=db.get_pool()))
+    monkeypatch.setattr(db, "create_tasks_table_if_not_exists", AsyncMock())
+
+    await db.init_db()
+
+    assert await postgres.fetchval("SELECT count(*) FROM fsm_states") == 0
 
 
 @pytest.mark.asyncio

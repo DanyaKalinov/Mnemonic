@@ -19,7 +19,7 @@ from db import (
     list_approved_users, get_recent_memories, set_last_digest_at,
     get_user, get_users_with_task_reminders, get_user_tasks,
     claim_task_reminder_run, disable_task_reminders,
-    cleanup_eva_commands, cleanup_chat_messages,
+    cleanup_eva_commands, cleanup_chat_messages, cleanup_fsm_states,
 )
 from ai_core import summarize_for_digest
 from access_control import ApprovalMiddleware
@@ -164,22 +164,24 @@ async def task_reminders_loop(bot: Bot):
 
 
 # === ФОНОВАЯ ЗАДАЧА: ОЧИСТКА УСТАРЕВШИХ ДАННЫХ ===
-# При старте и затем раз в 6 часов чистит eva_commands и chat_messages,
-# чтобы база не разрасталась (сроки и лимиты — константы в db.py).
+# Чистит команды, реплики и состояния FSM при старте и затем раз в 6 часов.
 CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60
 
 
 async def cleanup_loop():
+    cleanup_steps = (
+        ("eva_commands", cleanup_eva_commands),
+        ("chat_messages", cleanup_chat_messages),
+        ("fsm_states", cleanup_fsm_states),
+    )
     while True:
-        try:
-            commands_deleted = await cleanup_eva_commands()
-            messages_deleted = await cleanup_chat_messages()
-            logging.info(
-                "Очистка БД: eva_commands -%s, chat_messages -%s",
-                commands_deleted, messages_deleted,
-            )
-        except Exception as e:  # цикл не должен умирать из-за одной ошибки
-            logging.exception("Ошибка цикла очистки БД: %s", e)
+        for table, cleanup in cleanup_steps:
+            try:
+                deleted = await cleanup()
+            except Exception:
+                logging.exception("Ошибка очистки БД: %s", table)
+            else:
+                logging.info("Очистка БД: %s -%s", table, deleted)
         await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
 
 
@@ -241,7 +243,7 @@ async def on_startup(bot: Bot):
     await bot.set_webhook(
         url=webhook_url,
         secret_token=WEBHOOK_SECRET,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
     )
     print(f"🚀 Бот Ева запущен, webhook: {webhook_url}", flush=True)
 
@@ -249,6 +251,7 @@ async def on_startup(bot: Bot):
     # Если тут url пустой — проблема на стороне Telegram/токена, а не в коде.
     info = await bot.get_webhook_info()
     print(f"🔍 Telegram видит webhook как: {info.url!r}", flush=True)
+    print(f"📥 Событий Telegram в очереди: {info.pending_update_count}", flush=True)
     if info.last_error_message:
         print(f"⚠️ Последняя ошибка доставки от Telegram: {info.last_error_message}", flush=True)
 
