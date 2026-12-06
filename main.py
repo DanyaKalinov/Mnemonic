@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiogram.webhook.aiohttp_server import setup_application
 from aiohttp import web
 from config import BOT_TOKEN, ADMIN_ID
 from handlers import router
@@ -20,6 +20,7 @@ from db import (
     get_user, get_users_with_task_reminders, get_user_tasks,
     claim_task_reminder_run, disable_task_reminders,
     cleanup_eva_commands, cleanup_chat_messages, cleanup_fsm_states,
+    cleanup_telegram_webhook_updates,
 )
 from ai_core import summarize_for_digest
 from access_control import ApprovalMiddleware
@@ -31,6 +32,7 @@ from task_reminder_parser import next_run_from_config
 from bot_commands import set_default_commands, sync_commands_for_user
 # FSM-состояния хранятся в PostgreSQL и переживают деплой (вместо MemoryStorage)
 from fsm_storage import PostgresStorage
+from telegram_webhook import TelegramWebhookHandler
 
 logging.basicConfig(level=logging.INFO)
 
@@ -164,7 +166,7 @@ async def task_reminders_loop(bot: Bot):
 
 
 # === ФОНОВАЯ ЗАДАЧА: ОЧИСТКА УСТАРЕВШИХ ДАННЫХ ===
-# Чистит команды, реплики и состояния FSM при старте и затем раз в 6 часов.
+# Чистит команды, реплики, состояния FSM и отметки вебхука при старте и раз в 6 часов.
 CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60
 
 
@@ -173,6 +175,7 @@ async def cleanup_loop():
         ("eva_commands", cleanup_eva_commands),
         ("chat_messages", cleanup_chat_messages),
         ("fsm_states", cleanup_fsm_states),
+        ("telegram_webhook_updates", cleanup_telegram_webhook_updates),
     )
     while True:
         for table, cleanup in cleanup_steps:
@@ -321,9 +324,10 @@ def main():
     app["bot"] = bot  # нужен внутри eva_ws.py, чтобы слать уведомления владельцу
     app.router.add_get("/health", health)
     app.router.add_get("/ws/eva", eva_ws_handler)
-    SimpleRequestHandler(
+    TelegramWebhookHandler(
         dispatcher=dp,
         bot=bot,
+        handle_in_background=True,
         secret_token=WEBHOOK_SECRET,
     ).register(app, path=WEBHOOK_PATH)
 

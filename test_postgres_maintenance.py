@@ -232,6 +232,31 @@ async def test_db_startup_also_cleans_old_fsm_states(postgres, monkeypatch):
     await db.init_db()
 
     assert await postgres.fetchval("SELECT count(*) FROM fsm_states") == 0
+    assert await postgres.fetchval("SELECT count(*) FROM telegram_webhook_updates") == 0
+
+
+@pytest.mark.asyncio
+async def test_webhook_claim_is_scoped_to_bot_and_expires_after_48_hours(postgres):
+    await db.create_telegram_webhook_updates_table_if_not_exists()
+    await db.create_telegram_webhook_updates_table_if_not_exists()
+
+    assert await postgres.fetchval("""
+        SELECT relrowsecurity FROM pg_class WHERE oid = 'telegram_webhook_updates'::regclass
+    """)
+    assert await db.claim_telegram_webhook_update(bot_id=10, update_id=101)
+    assert await db.claim_telegram_webhook_update(bot_id=20, update_id=101)
+    assert await db.claim_telegram_webhook_update(bot_id=10, update_id=100)
+    await postgres.execute("""
+        UPDATE telegram_webhook_updates SET received_at = now() - INTERVAL '49 hours'
+        WHERE bot_id = 10 AND update_id = 101;
+        UPDATE telegram_webhook_updates SET received_at = now() - INTERVAL '48 hours'
+        WHERE bot_id = 10 AND update_id = 100;
+    """)
+    assert not await db.claim_telegram_webhook_update(bot_id=10, update_id=101)
+    assert await db.cleanup_telegram_webhook_updates() == 1
+    assert not await db.claim_telegram_webhook_update(bot_id=20, update_id=101)
+    assert not await db.claim_telegram_webhook_update(bot_id=10, update_id=100)
+    assert await db.claim_telegram_webhook_update(bot_id=10, update_id=101)
 
 
 @pytest.mark.asyncio

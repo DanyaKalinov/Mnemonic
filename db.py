@@ -40,6 +40,7 @@ async def init_db() -> None:
     await create_chat_history_table_if_not_exists()
     # Таблица состояний FSM: создание задач и т.д. переживают деплой
     await create_fsm_table_if_not_exists()
+    await create_telegram_webhook_updates_table_if_not_exists()
     await cleanup_fsm_states()
 
 
@@ -895,6 +896,46 @@ async def fsm_set_data(state_key: str, data: dict) -> None:
             state_key, json.dumps(data or {}, ensure_ascii=False),
         )
         await _fsm_delete_if_empty(conn, state_key)
+
+
+# ----- Повторная доставка вебхука Telegram -----
+TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS = 48
+
+
+async def create_telegram_webhook_updates_table_if_not_exists() -> None:
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS telegram_webhook_updates (
+                    bot_id BIGINT NOT NULL,
+                    update_id BIGINT NOT NULL,
+                    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (bot_id, update_id)
+                )
+            """)
+            # Таблица нужна только серверному подключению PostgreSQL.
+            await conn.execute("ALTER TABLE telegram_webhook_updates ENABLE ROW LEVEL SECURITY")
+
+
+async def claim_telegram_webhook_update(bot_id: int, update_id: int) -> bool:
+    """Регистрирует Update и возвращает True только для первой доставки."""
+    async with get_pool().acquire() as conn:
+        inserted = await conn.fetchval("""
+            INSERT INTO telegram_webhook_updates (bot_id, update_id)
+            VALUES ($1, $2)
+            ON CONFLICT (bot_id, update_id) DO NOTHING
+            RETURNING TRUE
+        """, bot_id, update_id)
+    return inserted is True
+
+
+async def cleanup_telegram_webhook_updates() -> int:
+    async with get_pool().acquire() as conn:
+        result = await conn.execute("""
+            DELETE FROM telegram_webhook_updates
+            WHERE received_at < now() - make_interval(hours => $1)
+        """, TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS)
+    return int(result.split()[-1])
 
 
 # ----- Очистка устаревших данных -----
