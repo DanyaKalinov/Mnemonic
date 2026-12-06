@@ -614,26 +614,22 @@ async def get_user_tasks(user_id: int) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-async def toggle_task_status(user_id: int, user_seq: int) -> Optional[str]:
-    """
-    Переключает статус задачи с pending на completed и наоборот.
-    Использует (user_id, user_seq) вместо глобального id — это закрывает дыру,
-    когда чужую задачу можно переключить подделанным callback.
-    Возвращает новый статус или None, если задача не найдена.
-    """
+async def toggle_task_status(user_id: int, task_id: int) -> Optional[str]:
+    """Переключает статус задачи владельца по её постоянному ID."""
     async with get_pool().acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT status FROM tasks WHERE user_id = $1 AND user_seq = $2",
-            user_id, user_seq,
-        )
-        if not row:
-            return None
-        new_status = "completed" if row["status"] == "pending" else "pending"
-        await conn.execute(
-            "UPDATE tasks SET status = $3 WHERE user_id = $1 AND user_seq = $2",
-            user_id, user_seq, new_status,
-        )
-    return new_status
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT status FROM tasks WHERE user_id = $1 AND id = $2 FOR UPDATE",
+                user_id, task_id,
+            )
+            if not row:
+                return None
+            new_status = "completed" if row["status"] == "pending" else "pending"
+            await conn.execute(
+                "UPDATE tasks SET status = $3 WHERE user_id = $1 AND id = $2",
+                user_id, task_id, new_status,
+            )
+            return new_status
 
 
 async def edit_task_title(user_id: int, user_seq: int, new_title: str) -> bool:

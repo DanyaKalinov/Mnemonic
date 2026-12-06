@@ -100,6 +100,10 @@ _DASHBOARD_INPUT = {
 
 
 # ----- Хелперы для Дашборда Задач -----
+_TASK_TOGGLE_PREFIX = "taskdash_id:"
+_STALE_TASK_DASHBOARD = "Дашборд устарел, открой заново: /dashboard"
+
+
 def build_progress_bar(completed: int, total: int, length: int = 10) -> str:
     """Формирует текстовый прогресс-бар."""
     if total == 0:
@@ -182,8 +186,7 @@ def build_dashboard_keyboard(tasks: list[dict], filter_type: str = "all") -> Inl
         builder.row(
             InlineKeyboardButton(
                 text=f"{btn_icon} #{user_seq}",
-                # Новый префикс taskdash_t: использует user_seq вместо id
-                callback_data=f"taskdash_t:{user_seq}:{filter_type}"
+                callback_data=f"{_TASK_TOGGLE_PREFIX}{task['id']}:{filter_type}",
             )
         )
 
@@ -337,18 +340,19 @@ async def handle_dashboard_filter(callback: CallbackQuery):
     await callback.message.answer(phrase)
 
 
-@router.callback_query(F.data.startswith("taskdash_t:"))
+@router.callback_query(F.data.startswith(_TASK_TOGGLE_PREFIX))
 async def handle_task_toggle(callback: CallbackQuery):
-    """
-    Переключает статус задачи по user_seq.
-    Новый формат: taskdash_t:<user_seq>:<filter_type>
-    """
-    parts = callback.data.split(":")
-    user_seq = int(parts[1])
-    filter_type = parts[2]
+    raw_id, _, filter_type = callback.data.removeprefix(_TASK_TOGGLE_PREFIX).partition(":")
+    try:
+        task_id = int(raw_id)
+    except ValueError:
+        task_id = 0
+    if not 0 < task_id < 2**63 or filter_type not in _DASHBOARD_FILTER_PHRASES:
+        await callback.answer(_STALE_TASK_DASHBOARD, show_alert=True)
+        return
     user_id = callback.from_user.id
 
-    new_status = await toggle_task_status(user_id=user_id, user_seq=user_seq)
+    new_status = await toggle_task_status(user_id=user_id, task_id=task_id)
     if new_status is None:
         await callback.answer("Задача не найдена!", show_alert=True)
         return
@@ -358,6 +362,7 @@ async def handle_task_toggle(callback: CallbackQuery):
     kb = build_dashboard_keyboard(tasks, filter_type)
 
     await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
     # Отправляем фразу Евы
     if new_status == "completed":
         phrase = random.choice(_DASHBOARD_TASK_TOGGLE_PHRASES["complete"])
@@ -366,14 +371,10 @@ async def handle_task_toggle(callback: CallbackQuery):
     await callback.message.answer(phrase)
 
 
-@router.callback_query(F.data.startswith("taskdash_toggle:"))
+@router.callback_query(F.data.startswith(("taskdash_t:", "taskdash_toggle:")))
 async def handle_task_toggle_legacy(callback: CallbackQuery):
-    """
-    Заглушка для старого формата callback_data (taskdash_toggle:<id>:<filter>).
-    В чате остались старые сообщения с глобальным id в callback_data.
-    Данные не меняем — только предупреждаем пользователя.
-    """
-    await callback.answer("Дашборд устарел, открой заново: /dashboard", show_alert=True)
+    """Просит обновить дашборд, созданный до смены формата кнопок."""
+    await callback.answer(_STALE_TASK_DASHBOARD, show_alert=True)
 
 
 @router.callback_query(F.data == "taskdash_clear")

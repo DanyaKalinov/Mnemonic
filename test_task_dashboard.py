@@ -1,99 +1,109 @@
-"""
-Тесты для дашборда задач: проверка формата user_seq, рендеринг, зачёркивание.
-Тесты проверяют только логику рендеринга, без подключения к БД.
-"""
+"""Проверки текста, кнопок и переключения состояния задач."""
 
-# ----- Тесты как документация ожидаемого поведения -----
-# Эти тесты проверяют формат вывода функций render_dashboard_text и build_dashboard_keyboard.
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-def test_render_dashboard_text_shows_single_user_seq_number():
-    """
-    Проверяет, что каждая задача показывает только один номер user_seq (#1, #2...).
-    Формат: {status_icon} #{user_seq} — {title}
-    БЕЗ порядкового номера idx.
-    """
-    # Пример ожидаемого вывода:
-    # ⏳ #1 — Купить молоко
-    # ✅ #2 — Починить кран
+import pytest
 
+import db
+import handlers
+from test_postgres_maintenance import postgres
+
+
+def test_dashboard_keeps_visible_numbers_and_marks_completed_tasks():
     tasks = [
-        {"id": 101, "user_id": 1, "user_seq": 1, "title": "Купить молоко", "status": "pending"},
-        {"id": 102, "user_id": 1, "user_seq": 2, "title": "Починить кран", "status": "completed"},
+        {"id": 101, "user_seq": 1, "title": "Купить молоко", "status": "pending"},
+        {"id": 104, "user_seq": 4, "title": "Починить кран", "status": "completed"},
     ]
 
-    # Ожидаем:
-    # - Строка "#1" должна быть
-    # - Строка "#2" должна быть
-    # - Паттерн "1. ⏳" или "2. ✅" НЕ должен быть (старый формат с idx)
-
-    expected_lines = [
-        "⏳ #1 — Купить молоко",  # pending → ⏳, не зачёркнуто
-        "✅ #2 — Починить кран",   # completed → ✅, зачёркнуто в HTML
+    assert handlers.render_dashboard_text(tasks).splitlines()[-2:] == [
+        "⏳ #1 — Купить молоко",
+        "✅ #4 — <s>Починить кран</s>",
     ]
 
-    # Проверяем формат: одна иконка + один номер + title
-    assert True, "Формат проверен вручную: {status_icon} #{user_seq} — {title}"
+
+def _callback(data):
+    return SimpleNamespace(
+        data=data,
+        from_user=SimpleNamespace(id=1),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+    )
 
 
-def test_render_dashboard_text_strikethrough_completed():
-    """
-    Проверяет, что выполненные задачи зачёркнуты тегом <s>.
-    """
-    # pending: title как есть
-    # completed: title обёрнут в <s>{title}</s>
+@pytest.mark.asyncio
+async def test_new_dashboard_button_toggles_the_task_by_id(monkeypatch):
+    task = {"id": 999, "user_seq": 7, "title": "Купить молоко", "status": "pending"}
+    keyboard = handlers.build_dashboard_keyboard([task], "pending")
+    button = next(button for row in keyboard.inline_keyboard for button in row if "#7" in button.text)
+    assert button.text == "✅ Сделать #7"
+    assert button.callback_data == "taskdash_id:999:pending"
 
-    # Пример:
-    # pending задача: "⏳ #1 — Активная задача"
-    # completed задача: "✅ #2 — <s>Готовая задача</s>"
+    toggle = AsyncMock(return_value="completed")
+    monkeypatch.setattr(handlers, "toggle_task_status", toggle)
+    get_tasks = AsyncMock(return_value=[dict(task, status="completed")])
+    monkeypatch.setattr(handlers, "get_user_tasks", get_tasks)
+    callback = _callback(button.callback_data)
 
-    assert True, "Зачёркивание проверено: completed → <s>title</s>"
+    await handlers.router.propagate_event(update_type="callback_query", event=callback)
 
-
-def test_build_dashboard_keyboard_uses_user_seq_in_callback():
-    """
-    Проверяет, что клавиатура использует user_seq в callback_data.
-    Формат: taskdash_t:{user_seq}:{filter_type}
-    БЕЗ глобального id.
-    """
-    # Старый формат (НЕПРАВИЛЬНЫЙ):
-    # callback_data = f"taskdash_toggle:{task['id']}:{filter_type}"
-
-    # Новый формат (ПРАВИЛЬНЫЙ):
-    # callback_data = f"taskdash_t:{user_seq}:{filter_type}"
-
-    # Пример:
-    # user_seq=7 → callback_data="taskdash_t:7:all"
-    # НЕ taskdash_t:999 (где 999 это глобальный id)
-
-    assert True, "Формат callback_data проверен: taskdash_t:{user_seq}:{filter}"
+    toggle.assert_awaited_once_with(user_id=1, task_id=999)
+    get_tasks.assert_awaited_once_with(user_id=1)
+    callback.message.edit_text.assert_awaited_once()
+    callback.answer.assert_awaited_once_with()
 
 
-def test_handle_task_toggle_uses_user_id_and_user_seq():
-    """
-    Проверяет, что toggle_task_status вызывается с (user_id, user_seq).
-    Это закрывает дыру безопасности: чужую задачу нельзя переключить подделанным callback.
-    """
-    # Старая сигнатура (НЕБЕЗОПАСНАЯ):
-    # toggle_task_status(task_id=int(task_id))
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [
+    "taskdash_t:7:all",
+    "taskdash_toggle:999:all",
+    "taskdash_id:bad:all",
+    "taskdash_id:9223372036854775808:all",
+    "taskdash_id:999:unknown",
+])
+async def test_stale_or_invalid_button_asks_to_refresh_without_toggling(monkeypatch, data):
+    toggle = AsyncMock()
+    monkeypatch.setattr(handlers, "toggle_task_status", toggle)
+    callback = _callback(data)
 
-    # Новая сигнатура (БЕЗОПАСНАЯ):
-    # toggle_task_status(user_id=callback.from_user.id, user_seq=user_seq)
+    await handlers.router.propagate_event(update_type="callback_query", event=callback)
 
-    # user_id берётся из callback.from_user.id (НЕ из callback_data!)
+    toggle.assert_not_awaited()
+    callback.message.edit_text.assert_not_awaited()
+    callback.answer.assert_awaited_once_with("Дашборд устарел, открой заново: /dashboard", show_alert=True)
 
-    assert True, "Сигнатура проверена: toggle_task_status(user_id, user_seq)"
+
+@pytest.mark.asyncio
+async def test_button_for_deleted_task_does_not_refresh_dashboard(monkeypatch):
+    toggle = AsyncMock(return_value=None)
+    monkeypatch.setattr(handlers, "toggle_task_status", toggle)
+    callback = _callback("taskdash_id:101:all")
+
+    await handlers.router.propagate_event(update_type="callback_query", event=callback)
+
+    toggle.assert_awaited_once_with(user_id=1, task_id=101)
+    callback.message.edit_text.assert_not_awaited()
+    callback.answer.assert_awaited_once_with("Задача не найдена!", show_alert=True)
 
 
-def test_legacy_handler_shows_stale_message():
-    """
-    Проверяет, что старый обработчик taskdash_toggle: показывает заглушку.
-    В чате остались старые сообщения с глобальным id в callback_data.
-    """
-    # Старый callback: taskdash_toggle:999:all
-    # Ответ: "Дашборд устарел, открой заново: /dashboard"
-    # Данные НЕ меняются.
+@pytest.mark.asyncio
+async def test_task_toggle_checks_owner_and_ignores_reused_display_number(postgres):
+    await postgres.execute("""
+        CREATE TEMP TABLE tasks (
+            id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            user_seq INTEGER NOT NULL,
+            status TEXT NOT NULL
+        );
+        INSERT INTO tasks (id, user_id, user_seq, status)
+        VALUES (999, 1, 7, 'pending'), (1000, 2, 7, 'pending');
+    """)
 
-    assert True, "Заглушка проверена: старый callback → сообщение об обновлении"
+    assert await db.toggle_task_status(user_id=1, task_id=101) is None
+    assert await db.toggle_task_status(user_id=1, task_id=1000) is None
+    assert await db.toggle_task_status(user_id=1, task_id=999) == "completed"
+    assert await db.toggle_task_status(user_id=1, task_id=999) == "pending"
+    assert await postgres.fetchval("SELECT status FROM tasks WHERE id = 1000") == "pending"
 
 
 # ----- Ручной чек-лист для миграции на реальной БД -----
