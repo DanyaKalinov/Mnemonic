@@ -1,47 +1,54 @@
 import json
 import os
 from dataclasses import dataclass
+from datetime import datetime
+from functools import partial
 from typing import Any, Optional
 
 import asyncpg
 from pgvector.asyncpg import register_vector
+
+from db_migrations import (
+    apply_migrations,
+    create_chat_history_schema,
+    create_fsm_schema,
+    create_tasks_schema,
+)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 _pool: Optional[asyncpg.Pool] = None
 
 
-async def _init_connection(conn: asyncpg.Connection) -> None:
-    # Регистрируем тип vector, чтобы asyncpg умел кодировать/декодировать
-    # эмбеддинги как обычные списки чисел Python (нужно для memory.py).
-    await register_vector(conn)
-
-
 async def init_db() -> None:
-    """Создаёт пул соединений с Postgres и инициализирует необходимые таблицы."""
+    """Обновляет схему БД и запускает пул PostgreSQL с кодеком pgvector."""
     global _pool
     if not DATABASE_URL:
         raise ValueError("❌ DATABASE_URL не задан в .env")
+
+    # На пустой БД кодек можно зарегистрировать только после установки расширения.
+    conn = await asyncpg.connect(dsn=DATABASE_URL, statement_cache_size=0)
+    try:
+        vector_schema = await apply_migrations(conn)
+    finally:
+        await conn.close()
+
     _pool = await asyncpg.create_pool(
         dsn=DATABASE_URL,
         min_size=1,
         max_size=5,
-        init=_init_connection,
+        init=partial(register_vector, schema=vector_schema),
         # Supabase Transaction pooler работает через PgBouncer в режиме
         # transaction, где соединения переиспользуются между запросами —
         # подготовленные выражения (prepared statements) там не работают.
         # asyncpg использует их по умолчанию, поэтому явно отключаем кэш.
         statement_cache_size=0,
     )
-    
-    # Автоматически создаем таблицу задач при запуске
-    await create_tasks_table_if_not_exists()
-    # Таблица истории диалога (нужна для контекста Gemini и локального мозга)
-    await create_chat_history_table_if_not_exists()
-    # Таблица состояний FSM: создание задач и т.д. переживают деплой
-    await create_fsm_table_if_not_exists()
-    await create_telegram_webhook_updates_table_if_not_exists()
-    await cleanup_fsm_states()
+    try:
+        await cleanup_fsm_states()
+    except BaseException:
+        await close_db()
+        raise
 
 
 async def close_db() -> None:
@@ -317,21 +324,22 @@ async def get_due_reminders() -> list[dict]:
     return [dict(row) for row in rows]
 
 
-async def mark_reminder_sent(reminder_id: int) -> None:
+async def claim_due_reminder(reminder_id: int, scheduled_at: datetime) -> bool:
+    """Фиксирует одну попытку доставки для срока, прочитанного в get_due_reminders."""
     async with get_pool().acquire() as conn:
-        await conn.execute(
-            "UPDATE reminders SET is_sent = true WHERE id = $1", reminder_id
-        )
-
-
-async def reschedule_reminder(reminder_id: int, recurrence: str) -> None:
-    """Переносит повторяющееся напоминание на следующий срок, не помечая его отправленным."""
-    interval = {"daily": "1 day", "weekly": "7 days", "monthly": "1 month"}[recurrence]
-    async with get_pool().acquire() as conn:
-        await conn.execute(
-            f"UPDATE reminders SET notify_at = notify_at + interval '{interval}' WHERE id = $1",
-            reminder_id,
-        )
+        claimed = await conn.fetchval("""
+            UPDATE reminders
+            SET is_sent = recurrence IS NULL OR recurrence NOT IN ('daily', 'weekly', 'monthly'),
+                notify_at = notify_at + CASE recurrence
+                    WHEN 'daily' THEN INTERVAL '1 day'
+                    WHEN 'weekly' THEN INTERVAL '7 days'
+                    WHEN 'monthly' THEN INTERVAL '1 month'
+                    ELSE INTERVAL '0 seconds'
+                END
+            WHERE id = $1 AND notify_at = $2 AND notify_at <= now() AND is_sent = false
+            RETURNING TRUE
+        """, reminder_id, scheduled_at)
+    return claimed is True
 
 
 async def snooze_reminder(reminder_id: int, minutes: int = 60) -> None:
@@ -468,63 +476,8 @@ async def update_eva_command_status(
 
 # ----- Задачи (Tasks) -----
 async def create_tasks_table_if_not_exists() -> None:
-    """
-    Создаёт таблицу tasks и таблицу task_counters, если их ещё нет.
-    Выполняет бэкфилл user_seq для существующих строк.
-    Идемпотентна — безопасна при каждом запуске.
-    """
     async with get_pool().acquire() as conn:
-        async with conn.transaction():
-            # 1. Добавляем колонку user_seq, если её нет
-            await conn.execute(
-                """
-                ALTER TABLE tasks ADD COLUMN IF NOT EXISTS user_seq INT;
-                """
-            )
-
-            # 2. Создаём таблицу счётчиков пользователей, если её нет
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS task_counters (
-                    user_id BIGINT PRIMARY KEY,
-                    last_seq INT NOT NULL DEFAULT 0
-                );
-                """
-            )
-
-            # 3. Бэкфилл: назначаем user_seq там, где он NULL
-            # ROW_NUMBER() даёт 1,2,3... в порядке created_at, id
-            await conn.execute(
-                """
-                UPDATE tasks AS t
-                SET user_seq = sub.user_seq
-                FROM (
-                    SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at, id) AS user_seq
-                    FROM tasks
-                ) AS sub
-                WHERE t.id = sub.id AND t.user_seq IS NULL;
-                """
-            )
-
-            # 4. Синхронизируем task_counters.last_seq = MAX(user_seq) по пользователю
-            # UPSERT: вставляем новых, обновляем существующих
-            await conn.execute(
-                """
-                INSERT INTO task_counters (user_id, last_seq)
-                SELECT user_id, MAX(user_seq)
-                FROM tasks
-                GROUP BY user_id
-                ON CONFLICT (user_id) DO UPDATE SET last_seq = EXCLUDED.last_seq;
-                """
-            )
-
-            # 5. Создаём уникальный индекс на (user_id, user_seq)
-            await conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS tasks_user_seq_uidx
-                ON tasks (user_id, user_seq);
-                """
-            )
+        await create_tasks_schema(conn)
 
 
 async def _next_user_seq(conn, user_id: int) -> int:
@@ -648,41 +601,16 @@ async def clear_completed_tasks(user_id: int) -> int:
 
 # ----- История диалога (контекст для Gemini и локального мозга) -----
 async def create_chat_history_table_if_not_exists() -> None:
-    """Создаёт таблицу chat_messages и индекс по (user_id, created_at). Идемпотентна."""
     async with get_pool().acquire() as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chat_messages (
-                id BIGSERIAL PRIMARY KEY,
-                user_id BIGINT NOT NULL,
-                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-                text TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS chat_messages_user_created_idx
-            ON chat_messages (user_id, created_at DESC)
-            """
-        )
-        # Telegram выдаёт идентификаторы сообщений отдельно для каждого чата.
-        await conn.execute(
-            """
-            ALTER TABLE chat_messages
-                ADD COLUMN IF NOT EXISTS tg_message_id BIGINT,
-                ADD COLUMN IF NOT EXISTS tg_chat_id BIGINT,
-                ADD COLUMN IF NOT EXISTS memory_id BIGINT
-            """
-        )
+        await create_chat_history_schema(conn)
 
 
-async def _insert_chat_message(
+async def insert_chat_message(
     conn: asyncpg.Connection, user_id: int, role: str, text: str,
     tg_message_id: Optional[int], tg_chat_id: Optional[int],
     memory_id: Optional[int] = None,
 ) -> int:
+    """Записывает реплику через соединение вызывающего кода."""
     return await conn.fetchval(
         """
         INSERT INTO chat_messages (user_id, role, text, tg_message_id, tg_chat_id, memory_id)
@@ -698,7 +626,7 @@ async def add_chat_message(
 ) -> int:
     """Сохраняет реплику агента. Переданные Telegram ID относятся к личному чату."""
     async with get_pool().acquire() as conn:
-        return await _insert_chat_message(
+        return await insert_chat_message(
             conn, user_id, role, text, tg_message_id,
             user_id if tg_message_id is not None else None,
         )
@@ -722,10 +650,10 @@ async def add_chat_exchange(
                     """,
                     user_id, user_text, embedding, tag,
                 )
-            user_row_id = await _insert_chat_message(
+            user_row_id = await insert_chat_message(
                 conn, user_id, "user", user_text, user_tg_message_id, tg_chat_id, memory_id
             )
-            assistant_row_id = await _insert_chat_message(
+            assistant_row_id = await insert_chat_message(
                 conn, user_id, "assistant", assistant_text, assistant_tg_message_id, tg_chat_id
             )
     return user_row_id, assistant_row_id
@@ -829,18 +757,8 @@ FSM_STALE_DAYS = 7
 
 
 async def create_fsm_table_if_not_exists() -> None:
-    """Создаёт таблицу состояний FSM, если её ещё нет."""
     async with get_pool().acquire() as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fsm_states (
-                state_key TEXT PRIMARY KEY,
-                state TEXT,
-                data JSONB NOT NULL DEFAULT '{}'::jsonb,
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-            """
-        )
+        await create_fsm_schema(conn)
 
 
 async def _fsm_delete_if_empty(conn, state_key: str) -> None:
@@ -902,38 +820,55 @@ async def fsm_set_data(state_key: str, data: dict) -> None:
 TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS = 48
 
 
-async def create_telegram_webhook_updates_table_if_not_exists() -> None:
-    async with get_pool().acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS telegram_webhook_updates (
-                    bot_id BIGINT NOT NULL,
-                    update_id BIGINT NOT NULL,
-                    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    PRIMARY KEY (bot_id, update_id)
-                )
-            """)
-            # Таблица нужна только серверному подключению PostgreSQL.
-            await conn.execute("ALTER TABLE telegram_webhook_updates ENABLE ROW LEVEL SECURITY")
-
-
-async def claim_telegram_webhook_update(bot_id: int, update_id: int) -> bool:
-    """Регистрирует Update и возвращает True только для первой доставки."""
+async def enqueue_telegram_webhook_update(bot_id: int, update_id: int, payload: str) -> bool:
+    """Записывает тело события. Повторная доставка оставляет исходную запись."""
     async with get_pool().acquire() as conn:
         inserted = await conn.fetchval("""
-            INSERT INTO telegram_webhook_updates (bot_id, update_id)
-            VALUES ($1, $2)
+            INSERT INTO telegram_webhook_updates (bot_id, update_id, payload)
+            VALUES ($1, $2, $3)
             ON CONFLICT (bot_id, update_id) DO NOTHING
             RETURNING TRUE
-        """, bot_id, update_id)
+        """, bot_id, update_id, payload)
     return inserted is True
+
+
+async def take_telegram_webhook_update(bot_id: int) -> Optional[tuple[int, str]]:
+    """Забирает ожидающее событие и убирает его тело из очереди до вызова обработчика."""
+    async with get_pool().acquire() as conn:
+        row = await conn.fetchrow("""
+            WITH pending AS (
+                SELECT update_id, payload
+                FROM telegram_webhook_updates
+                WHERE bot_id = $1 AND payload IS NOT NULL
+                    AND received_at >= now() - make_interval(hours => $2)
+                ORDER BY received_at, update_id
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE telegram_webhook_updates AS event
+            SET payload = NULL, started_at = now()
+            FROM pending
+            WHERE event.bot_id = $1 AND event.update_id = pending.update_id
+            RETURNING event.update_id, pending.payload
+        """, bot_id, TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS)
+    if row is None:
+        return None
+    return row["update_id"], row["payload"]
+
+
+async def finish_telegram_webhook_update(bot_id: int, update_id: int) -> None:
+    async with get_pool().acquire() as conn:
+        await conn.execute("""
+            UPDATE telegram_webhook_updates SET finished_at = now()
+            WHERE bot_id = $1 AND update_id = $2 AND started_at IS NOT NULL AND finished_at IS NULL
+        """, bot_id, update_id)
 
 
 async def cleanup_telegram_webhook_updates() -> int:
     async with get_pool().acquire() as conn:
         result = await conn.execute("""
             DELETE FROM telegram_webhook_updates
-            WHERE received_at < now() - make_interval(hours => $1)
+            WHERE GREATEST(received_at, started_at, finished_at) < now() - make_interval(hours => $1)
         """, TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS)
     return int(result.split()[-1])
 

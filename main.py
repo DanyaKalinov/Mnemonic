@@ -3,6 +3,7 @@ import html
 import logging
 import os
 import json
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -15,7 +16,7 @@ from config import BOT_TOKEN, ADMIN_ID
 from handlers import router
 from db import (
     init_db, close_db,
-    get_due_reminders, mark_reminder_sent, reschedule_reminder,
+    get_due_reminders, claim_due_reminder,
     list_approved_users, get_recent_memories, set_last_digest_at,
     get_user, get_users_with_task_reminders, get_user_tasks,
     claim_task_reminder_run, disable_task_reminders,
@@ -62,33 +63,43 @@ WEB_SERVER_PORT = int(os.getenv("PORT", "10000"))
 
 
 # === ФОНОВАЯ ЗАДАЧА ДЛЯ НАПОМИНАНИЙ ===
-async def check_reminders(bot: Bot):
+async def _run_background_loop(
+    bot: Bot, tick: Callable[[Bot], Awaitable[None]], interval_seconds: int, name: str,
+) -> None:
     while True:
-        due_reminders = await get_due_reminders()
-        for reminder in due_reminders:
-            user_id = reminder['user_id']
-            text = reminder['text']
-            recurrence = reminder.get('recurrence')
+        try:
+            await tick(bot)
+        except Exception as exc:
+            logging.exception("Ошибка цикла %s: %s", name, exc)
+        await asyncio.sleep(interval_seconds)
+
+
+async def _reminders_tick(bot: Bot) -> None:
+    for reminder in await get_due_reminders():
+        reminder_id = reminder["id"]
+        user_id = reminder["user_id"]
+        text = reminder["text"]
+        try:
             keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="✅ Сделано", callback_data=f"remdone:{reminder['id']}"),
-                InlineKeyboardButton(text="⏰ Отложить на час", callback_data=f"remsnooze:{reminder['id']}"),
+                InlineKeyboardButton(text="✅ Сделано", callback_data=f"remdone:{reminder_id}"),
+                InlineKeyboardButton(text="⏰ Отложить на час", callback_data=f"remsnooze:{reminder_id}"),
             ]])
-            try:
-                await bot.send_message(user_id, f"⏰ Напоминание: {text}", reply_markup=keyboard)
-                # Дублируем напоминание подключённому desktop-агенту — он покажет
-                # тост и проиграет звук на ПК владельца. Если агент офлайн,
-                # notify_agent_reminder вернёт False — просто пропускаем.
-                await notify_agent_reminder(user_id, text)
-                if recurrence:
-                    # Повторяющееся — переносим на следующий срок, не помечаем отправленным насовсем
-                    await reschedule_reminder(reminder['id'], recurrence)
-                else:
-                    await mark_reminder_sent(reminder['id'])
-            except Exception as e:
-                print(f"Ошибка отправки напоминания {reminder['id']}: {e}")
-        await asyncio.sleep(30)
+            if not await claim_due_reminder(reminder_id, reminder["notify_at"]):
+                continue
+        except Exception:
+            logging.exception("Не удалось подготовить отправку напоминания %s", reminder_id)
+            continue
+
+        try:
+            await bot.send_message(user_id, f"⏰ Напоминание: {text}", reply_markup=keyboard)
+            # Подключённый ПК-агент покажет напоминание и проиграет звук.
+            await notify_agent_reminder(user_id, text)
+        except Exception:
+            logging.exception("Ошибка доставки напоминания %s", reminder_id)
 
 
+async def check_reminders(bot: Bot) -> None:
+    await _run_background_loop(bot, _reminders_tick, 30, "напоминаний")
 
 # === ФОНОВАЯ ЗАДАЧА: НАПОМИНАНИЯ О ЗАДАЧАХ ===
 # Раз в минуту смотрит пользователей с включёнными напоминаниями и шлёт компактный список
@@ -156,13 +167,10 @@ async def _task_reminders_tick(bot: Bot) -> None:
             logging.exception("Не удалось отправить напоминание о задачах %s: %s", user_id, e)
 
 
-async def task_reminders_loop(bot: Bot):
-    while True:
-        try:
-            await _task_reminders_tick(bot)
-        except Exception as e:  # цикл не должен умирать из-за одной ошибки
-            logging.exception("Ошибка цикла напоминаний о задачах: %s", e)
-        await asyncio.sleep(TASK_REMINDER_TICK_SECONDS)
+async def task_reminders_loop(bot: Bot) -> None:
+    await _run_background_loop(
+        bot, _task_reminders_tick, TASK_REMINDER_TICK_SECONDS, "напоминаний о задачах",
+    )
 
 
 # === ФОНОВАЯ ЗАДАЧА: ОЧИСТКА УСТАРЕВШИХ ДАННЫХ ===
@@ -193,51 +201,53 @@ async def cleanup_loop():
 # ли у него 9:00 УТРА ПО ЕГО СОБСТВЕННОМУ часовому поясу (не по времени
 # сервера — Render работает в UTC, а пользователи могут быть в любом
 # поясе), и не отправляли ли ему дайджест уже сегодня (по его же дате).
-async def send_daily_digest(bot: Bot):
-    while True:
-        user_ids = await list_approved_users()
-        for user_id in user_ids:
-            user = await get_user(user_id)
-            if user is None:
-                continue
+async def _send_user_daily_digest(bot: Bot, user_id: int) -> None:
+    user = await get_user(user_id)
+    if user is None:
+        return
 
-            tz_name = (user["settings"] or {}).get("timezone") or "UTC"
-            try:
-                tz = ZoneInfo(tz_name)
-            except Exception:
-                tz = ZoneInfo("UTC")
+    tz_name = (user["settings"] or {}).get("timezone") or "UTC"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = ZoneInfo("UTC")
 
-            local_now = datetime.now(timezone.utc).astimezone(tz)
-            if local_now.hour != 9:
-                continue
+    local_now = datetime.now(timezone.utc).astimezone(tz)
+    if local_now.hour != 9:
+        return
 
-            last_digest_at = user.get("last_digest_at")
-            if last_digest_at is not None:
-                last_local_date = last_digest_at.astimezone(tz).date()
-                if last_local_date == local_now.date():
-                    continue  # сегодня уже отправляли
+    last_digest_at = user.get("last_digest_at")
+    if last_digest_at is not None and last_digest_at.astimezone(tz).date() == local_now.date():
+        return
 
-            entries = await get_recent_memories(user_id, hours=24)
-            if not entries:
-                await set_last_digest_at(user_id)  # чтобы не проверять его снова весь час
-                continue
+    entries = await get_recent_memories(user_id, hours=24)
+    if entries:
+        digest_entries = [
+            {
+                "text": entry["text"],
+                "created_at_local": entry["created_at"].astimezone(tz).strftime("%d.%m.%Y %H:%M"),
+            }
+            for entry in entries
+        ]
+        summary = await summarize_for_digest(digest_entries, local_now.strftime("%d.%m.%Y"))
+        if not summary:
+            return
+        await bot.send_message(user_id, f"📰 Дайджест за день:\n\n{summary}")
 
-            digest_entries = [
-                {
-                    "text": e["text"],
-                    "created_at_local": e["created_at"].astimezone(tz).strftime("%d.%m.%Y %H:%M"),
-                }
-                for e in entries
-            ]
-            today_str = local_now.strftime("%d.%m.%Y")
-            summary = await summarize_for_digest(digest_entries, today_str)
-            if summary:
-                try:
-                    await bot.send_message(user_id, f"📰 Дайджест за день:\n\n{summary}")
-                    await set_last_digest_at(user_id)
-                except Exception as e:
-                    print(f"Не удалось отправить дайджест {user_id}: {e}")
-        await asyncio.sleep(600)
+    # При пустой истории отмечаем проверку, чтобы не повторять её весь час.
+    await set_last_digest_at(user_id)
+
+
+async def _daily_digest_tick(bot: Bot) -> None:
+    for user_id in await list_approved_users():
+        try:
+            await _send_user_daily_digest(bot, user_id)
+        except Exception:
+            logging.exception("Не удалось обработать дайджест пользователя %s", user_id)
+
+
+async def send_daily_digest(bot: Bot) -> None:
+    await _run_background_loop(bot, _daily_digest_tick, 600, "ежедневного дайджеста")
 
 
 async def on_startup(bot: Bot):
@@ -324,14 +334,16 @@ def main():
     app["bot"] = bot  # нужен внутри eva_ws.py, чтобы слать уведомления владельцу
     app.router.add_get("/health", health)
     app.router.add_get("/ws/eva", eva_ws_handler)
-    TelegramWebhookHandler(
+    webhook = TelegramWebhookHandler(
         dispatcher=dp,
         bot=bot,
-        handle_in_background=True,
         secret_token=WEBHOOK_SECRET,
-    ).register(app, path=WEBHOOK_PATH)
+    )
+    webhook.register(app, path=WEBHOOK_PATH)
 
     setup_application(app, dp, bot=bot)
+    # Сначала выполняется on_startup с миграциями, затем читается очередь.
+    app.on_startup.append(webhook.start_queue)
 
     web.run_app(app, host=WEB_SERVER_HOST, port=WEB_SERVER_PORT)
 

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
@@ -47,6 +48,89 @@ async def test_cleanup_loop_runs_other_steps_and_retries_after_failure(server, m
         "Очистка БД: fsm_states -0",
         "Очистка БД: telegram_webhook_updates -0",
     ]
+
+
+@pytest.mark.asyncio
+async def test_reminders_loop_retries_after_due_reminders_read_fails(server, monkeypatch, caplog):
+    scheduled_at = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+    reminder = {"id": 3, "user_id": 11, "text": "Полить цветы", "notify_at": scheduled_at}
+    get_due = AsyncMock(side_effect=[RuntimeError("База недоступна"), [reminder]])
+    claim = AsyncMock(return_value=True)
+    notify_agent = AsyncMock()
+    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(server, "get_due_reminders", get_due)
+    monkeypatch.setattr(server, "claim_due_reminder", claim)
+    monkeypatch.setattr(server, "notify_agent_reminder", notify_agent)
+    monkeypatch.setattr(server, "asyncio", SimpleNamespace(sleep=sleep))
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await server.check_reminders(bot)
+
+    assert get_due.await_count == 2
+    assert sleep.await_args_list == [call(30), call(30)]
+    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_args.args == (11, "⏰ Напоминание: Полить цветы")
+    claim.assert_awaited_once_with(3, scheduled_at)
+    notify_agent.assert_awaited_once_with(11, "Полить цветы")
+    assert "Ошибка цикла напоминаний" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_step", ["database", "telegram", "agent"])
+async def test_reminder_tick_handles_failure_without_resending_claimed_slot(
+    server, monkeypatch, caplog, failed_step,
+):
+    scheduled_at = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+    reminder = {"id": 3, "user_id": 11, "text": "Полить цветы", "notify_at": scheduled_at}
+    error = RuntimeError("Временная ошибка")
+    claim = AsyncMock(side_effect=[error, True] if failed_step == "database" else [True, False])
+    notify_agent = AsyncMock(side_effect=error if failed_step == "agent" else None)
+    telegram = AsyncMock(side_effect=error if failed_step == "telegram" else None)
+    monkeypatch.setattr(server, "get_due_reminders", AsyncMock(return_value=[reminder]))
+    monkeypatch.setattr(server, "claim_due_reminder", claim)
+    monkeypatch.setattr(server, "notify_agent_reminder", notify_agent)
+    bot = SimpleNamespace(send_message=telegram)
+
+    await server._reminders_tick(bot)
+    assert telegram.await_count == int(failed_step != "database")
+    await server._reminders_tick(bot)
+
+    assert claim.await_args_list == [call(3, scheduled_at), call(3, scheduled_at)]
+    telegram.assert_awaited_once()
+    assert notify_agent.await_count == int(failed_step != "telegram")
+    assert "напоминания 3" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_digest_loop_retries_reads_and_skips_failed_user(server, monkeypatch, caplog):
+    now = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+    list_approved = AsyncMock(side_effect=[RuntimeError("База недоступна"), [11, 22]])
+    get_user = AsyncMock(side_effect=[RuntimeError("Не удалось прочитать пользователя"), {"settings": {}}])
+    get_memories = AsyncMock(return_value=[{"text": "Заметка", "created_at": now}])
+    summarize = AsyncMock(return_value="Итог дня")
+    mark_sent = AsyncMock()
+    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(server, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(server, "list_approved_users", list_approved)
+    monkeypatch.setattr(server, "get_user", get_user)
+    monkeypatch.setattr(server, "get_recent_memories", get_memories)
+    monkeypatch.setattr(server, "summarize_for_digest", summarize)
+    monkeypatch.setattr(server, "set_last_digest_at", mark_sent)
+    monkeypatch.setattr(server, "asyncio", SimpleNamespace(sleep=sleep))
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await server.send_daily_digest(bot)
+
+    assert list_approved.await_count == 2
+    assert sleep.await_args_list == [call(600), call(600)]
+    assert get_user.await_args_list == [call(11), call(22)]
+    get_memories.assert_awaited_once_with(22, hours=24)
+    bot.send_message.assert_awaited_once_with(22, "📰 Дайджест за день:\n\nИтог дня")
+    mark_sent.assert_awaited_once_with(22)
+    assert "Ошибка цикла ежедневного дайджеста" in caplog.text
+    assert "Не удалось обработать дайджест пользователя 11" in caplog.text
 
 
 @pytest.mark.asyncio

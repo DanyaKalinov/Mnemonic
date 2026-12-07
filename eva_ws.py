@@ -34,7 +34,6 @@ from aiogram.types import BufferedInputFile, Message
 from aiohttp import web, WSMsgType
 
 from config import EVA_AGENT_SECRET
-import chat_state
 from db import (
     get_pending_eva_commands, update_eva_command_status, get_eva_command, can_use_eva,
     get_chat_messages_with_ids, delete_chat_messages,
@@ -43,7 +42,6 @@ from eva_agent_registry import (
     register_agent, unregister_agent, push_command_to_agents, get_owner_id_for_agent,
     send_to_user_agent,
 )
-from memory import search_memory
 
 # Сколько последних реплик диалога показывать в окне приложения при подключении
 CHAT_HISTORY_WINDOW_LIMIT = 100
@@ -85,7 +83,7 @@ async def eva_ws_handler(request: web.Request) -> web.WebSocketResponse:
     try:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
-                await _handle_agent_message(msg.data, bot, agent_id, ws)
+                await _handle_agent_message(msg.data, bot, agent_id, ws, owner_id=owner_id)
             elif msg.type == WSMsgType.ERROR:
                 print(f"⚠️ Ошибка WS-соединения с агентом {agent_id}: {ws.exception()}", flush=True)
     finally:
@@ -130,11 +128,15 @@ async def _handle_delete_message_request(data: dict, bot: Bot, agent_id: str) ->
     await send_to_user_agent(owner_id, {"type": "chat_deleted", "ids": [msg_id]})
 
 
-async def _handle_agent_message(raw: str, bot: Bot, agent_id: str, ws: web.WebSocketResponse) -> None:
+async def _handle_agent_message(
+    raw: str, bot: Bot, agent_id: str, ws: web.WebSocketResponse, *, owner_id: int,
+) -> None:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
         print(f"⚠️ Агент прислал не-JSON: {raw[:200]}", flush=True)
+        return
+    if not isinstance(data, dict):
         return
 
     msg_type = data.get("type")
@@ -145,43 +147,25 @@ async def _handle_agent_message(raw: str, bot: Bot, agent_id: str, ws: web.WebSo
         await _handle_voice_command_message(data, bot, agent_id)
     elif msg_type == "chat_result":
         from eva_engine import handle_chat_result
-        await handle_chat_result(bot, data)
+        await handle_chat_result(bot, owner_id, data)
     elif msg_type == "confirm_request":
         from eva_engine import handle_confirm_request
-        await handle_confirm_request(bot, agent_id, data)
+        await handle_confirm_request(bot, owner_id, data)
     elif msg_type == "cloud_action":
         from eva_engine import handle_cloud_action
         await handle_cloud_action(ws, agent_id, data)
     elif msg_type == "delete_message":
         await _handle_delete_message_request(data, bot, agent_id)
     elif msg_type == "chat":
-        text = data.get("text", "")
-        from chat_state import new_message_id
-        import eva_engine
-        owner_id = get_owner_id_for_agent(agent_id)
-        if owner_id is not None:
-            message_id = new_message_id()
-            eva_engine.chat_state.register_message(message_id, owner_id, "app", text)
-            memories = await search_memory(owner_id, text, k=5)
-            # История диалога — как в relay_to_agent: грузим ДО сохранения текущей реплики
-            history = await eva_engine.load_history_for_agent(owner_id)
-            user_row_id = await eva_engine.save_chat_message(owner_id, "user", text)
-            # Запоминаем id реплики: когда придёт ответ, «Забыть» в Telegram удалит обе
-            meta = chat_state.get_message(message_id)
-            if meta is not None:
-                meta["user_row_id"] = user_row_id
-            await ws.send_str(
-                json.dumps(
-                    {
-                        "type": "chat",
-                        "message_id": message_id,
-                        "text": text,
-                        "origin": "app",
-                        "memory": memories,
-                        "history": history,
-                    }
-                )
-            )
+        from eva_engine import CHAT_REQUEST_ERROR, prepare_chat_for_agent
+
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return
+        payload = await prepare_chat_for_agent(owner_id, text, "app")
+        if payload is None:
+            payload = {"type": "chat_echo", "role": "system", "text": CHAT_REQUEST_ERROR}
+        await ws.send_str(json.dumps(payload))
     elif msg_type == "agent_notify":
         from eva_agent_registry import notify_app
         text = data.get("text", "")

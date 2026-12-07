@@ -1,6 +1,11 @@
 import pytest
+import asyncpg
+
+import db
+import db_migrations
 from eva_agent_registry import register_agent, get_user_agent, send_to_user_agent, unregister_agent
-from chat_state import new_message_id, register_message, get_message
+from chat_state import create_chat_request, get_chat_request_text, record_chat_reply
+from test_postgres_maintenance import migration_postgres, postgres
 
 
 class FakeWS:
@@ -23,9 +28,34 @@ async def test_registry_routes_to_specific_user_only():
     unregister_agent("p2")
 
 
-def test_chat_state_message_roundtrip():
-    mid = new_message_id()
-    register_message(mid, user_id=111, origin="app", command_text="привет")
-    m = get_message(mid)
-    assert m == {"user_id": 111, "origin": "app", "command_text": "привет"}
-    assert get_message(999999) is None
+@pytest.mark.asyncio
+async def test_chat_request_lookup_checks_owner_and_is_removed_with_its_question(migration_postgres):
+    await db_migrations.apply_migrations(migration_postgres)
+    request_id, question_id = await create_chat_request(111, "telegram", "Привет", 33)
+
+    assert request_id >= 2**32
+    assert await get_chat_request_text(111, request_id) == "Привет"
+    assert await get_chat_request_text(222, request_id) is None
+    assert await record_chat_reply(222, request_id, "Чужой ответ") is None
+
+    await db.delete_chat_messages(111, [question_id])
+    assert await get_chat_request_text(111, request_id) is None
+    assert await record_chat_reply(111, request_id, "Запоздалый ответ") is None
+
+
+@pytest.mark.asyncio
+async def test_chat_reply_can_retry_if_saving_history_rolls_back(migration_postgres):
+    conn = migration_postgres
+    await db_migrations.apply_migrations(conn)
+    request_id, question_id = await create_chat_request(111, "voice", "Вопрос")
+    await conn.execute("ALTER TABLE chat_messages ADD CHECK (text <> 'Сбой при сохранении')")
+
+    with pytest.raises(asyncpg.CheckViolationError):
+        await record_chat_reply(111, request_id, "Сбой при сохранении")
+
+    saved = await record_chat_reply(111, request_id, "Ответ")
+    assert saved.origin == "voice"
+    assert saved.user_message_id == question_id
+    assert saved.assistant_message_id is not None
+    assert await record_chat_reply(111, request_id, "Повтор ответа") is None
+    assert [row["text"] for row in await db.get_recent_chat_messages(111)] == ["Вопрос", "Ответ"]

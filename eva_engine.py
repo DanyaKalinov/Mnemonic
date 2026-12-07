@@ -14,6 +14,7 @@
 голос не может, например, удалить файл или выключить ПК без этого шага.
 """
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
@@ -22,11 +23,13 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 
 from ai_core import interpret_eva_command, ask_web, CHAT_HISTORY_LIMIT, CHAT_MESSAGE_MAX_CHARS
-from db import add_eva_command, add_chat_exchange, add_chat_message, get_recent_chat_messages
+from db import add_eva_command, add_chat_exchange, get_recent_chat_messages
 from eva_agent_registry import push_command_to_agents, get_user_agent, send_to_user_agent, speak_to_owner
 from eva_command_parser import parse_eva_command, split_into_subcommands
-import chat_state
-from chat_state import new_message_id, register_message
+from chat_state import (
+    create_chat_request, get_chat_request_text, is_chat_request_id, link_telegram_reply,
+    record_chat_reply,
+)
 from memory import search_memory
 
 ReplyFunc = Callable[[str], Awaitable[Optional[Message]]]
@@ -34,7 +37,8 @@ ReplyFunc = Callable[[str], Awaitable[Optional[Message]]]
 # Каналы, в которых "говорим" с агентом.
 _ORIGIN_TELEGRAM = "telegram"
 _ORIGIN_VOICE = "voice"
-_ORIGIN_APP = "app"
+CHAT_REQUEST_ERROR = "Не удалось отправить запрос Еве. Попробуй ещё раз."
+logger = logging.getLogger(__name__)
 
 TOP_MEMORY_K = 5
 
@@ -76,23 +80,6 @@ async def load_history_for_agent(user_id: int) -> list[dict]:
         print(f"⚠️ Не удалось загрузить историю для агента: {e}", flush=True)
         return []
     return [{"role": r["role"], "text": r["text"][:CHAT_MESSAGE_MAX_CHARS]} for r in rows]
-
-
-async def save_chat_message(
-    user_id: int, role: str, text: str, tg_message_id: Optional[int] = None
-) -> Optional[int]:
-    """Сохраняет реплику в историю и возвращает её id (None — не сохранилась).
-    Сбой записи не должен ломать ответ пользователю.
-    Публичная функция: используется и в eva_ws.py."""
-    if not text or not text.strip():
-        return None
-    try:
-        row_id = await add_chat_message(user_id, role, text, tg_message_id)
-    except Exception as e:
-        print(f"⚠️ Не удалось сохранить реплику в историю: {e}", flush=True)
-        return None
-    await _notify_chat_message(user_id, row_id, role, text)
-    return row_id
 
 
 async def _notify_chat_message(user_id: int, row_id: int, role: str, text: str) -> None:
@@ -140,6 +127,30 @@ async def _reply_with_offline_history(
             print(f"⚠️ Не удалось добавить кнопку «Забыть»: {e}", flush=True)
 
 
+async def prepare_chat_for_agent(
+    user_id: int, text: str, origin: str, user_tg_message_id: int | None = None,
+) -> dict | None:
+    if not text or not text.strip():
+        return None
+    try:
+        memories = await search_memory(user_id, text, k=TOP_MEMORY_K)
+        # История берётся до сохранения вопроса, чтобы он не попал в запрос дважды.
+        history = await load_history_for_agent(user_id)
+        message_id, user_row_id = await create_chat_request(user_id, origin, text, user_tg_message_id)
+    except Exception:
+        logger.exception("Не удалось подготовить запрос к агенту владельца %s", user_id)
+        return None
+    await _notify_chat_message(user_id, user_row_id, "user", text)
+    return {
+        "type": "chat",
+        "message_id": message_id,
+        "text": text,
+        "origin": origin,
+        "memory": memories,
+        "history": history,
+    }
+
+
 async def relay_to_agent(
     bot: Bot,
     user_id: int,
@@ -153,26 +164,10 @@ async def relay_to_agent(
     user_tg_message_id — id сообщения пользователя в Telegram (если оно оттуда),
     нужен для кнопки «Забыть»."""
     origin = _ORIGIN_VOICE if source == "voice" else _ORIGIN_TELEGRAM
-    message_id = new_message_id()
-    register_message(message_id, user_id, origin, text)
-
-    memories = await search_memory(user_id, text, k=TOP_MEMORY_K)
-    # История берётся ДО сохранения текущей реплики, иначе вопрос попадёт в неё дважды
-    history = await load_history_for_agent(user_id)
-    payload = {
-        "type": "chat",
-        "message_id": message_id,
-        "text": text,
-        "origin": origin,
-        "memory": memories,
-        "history": history,
-    }
-    # Вопрос сохраняем до отправки, чтобы порядок реплик в истории был верным
-    user_row_id = await save_chat_message(user_id, "user", text, user_tg_message_id)
-    # Запоминаем id строки: когда придёт ответ, кнопка «Забыть» удалит обе реплики
-    meta = chat_state.get_message(message_id)
-    if meta is not None:
-        meta["user_row_id"] = user_row_id
+    payload = await prepare_chat_for_agent(user_id, text, origin, user_tg_message_id)
+    if payload is None:
+        await reply(CHAT_REQUEST_ERROR)
+        return
     sent = await send_to_user_agent(user_id, payload)
     if not sent:
         await reply("📥 Агент сейчас не на связи — попробуй позже.")
@@ -383,64 +378,65 @@ async def _deliver_text(
         return None
 
 
-async def handle_chat_result(bot: Bot, data: dict) -> None:
+async def handle_chat_result(bot: Bot, owner_id: int, data: dict) -> None:
     message_id = data.get("message_id")
-    meta = chat_state.get_message(message_id) if message_id else None
-    if meta is None:
+    if not is_chat_request_id(message_id):
         return
-    user_id = meta["user_id"]
     kind = data.get("kind", "answer")
     raw_text = str(data.get("text") or "")
     shown_text = f"⚠️ {raw_text}" if kind == "error" else raw_text
+    history_text = raw_text if kind != "error" and raw_text.strip() else None
 
-    sent = await _deliver_text(bot, user_id, shown_text, data.get("image_base64"))
+    try:
+        saved = await record_chat_reply(owner_id, message_id, history_text)
+    except Exception:
+        logger.exception("Не удалось сохранить ответ агента на запрос %s", message_id)
+        return
+    if saved is None:
+        return
 
-    # Ответ Евы сохраняем в историю (ошибки — нет, это шум для модели).
-    # Вместе с id сообщения в Telegram: по нему «Забыть» удалит и сообщение из чата.
-    if kind != "error":
-        assistant_row_id = await save_chat_message(
-            user_id, "assistant", raw_text, sent.message_id if sent else None
-        )
-        if sent is not None and assistant_row_id is not None:
+    sent = await _deliver_text(bot, owner_id, shown_text, data.get("image_base64"))
+    assistant_row_id = saved.assistant_message_id
+    if assistant_row_id is not None:
+        if sent is not None:
             try:
-                await bot.edit_message_reply_markup(
-                    chat_id=user_id,
-                    message_id=sent.message_id,
-                    reply_markup=build_forget_keyboard(meta.get("user_row_id") or 0, assistant_row_id),
-                )
-            except Exception as e:
-                print(f"⚠️ Не удалось добавить кнопку «Забыть»: {e}", flush=True)
+                if await link_telegram_reply(owner_id, assistant_row_id, sent.message_id):
+                    await bot.edit_message_reply_markup(
+                        chat_id=owner_id,
+                        message_id=sent.message_id,
+                        reply_markup=build_forget_keyboard(saved.user_message_id, assistant_row_id),
+                    )
+            except Exception:
+                logger.exception("Не удалось привязать сообщение Telegram к ответу на запрос %s", message_id)
+        await _notify_chat_message(owner_id, assistant_row_id, "assistant", raw_text)
 
-    # голос: если пришло голосом — озвучиваем на ПК
-    if meta.get("origin") == "voice":
-        await speak_to_owner(user_id, shown_text)
+    if saved.origin == _ORIGIN_VOICE:
+        await speak_to_owner(owner_id, shown_text)
 
 
-async def handle_confirm_request(bot: Bot, agent_id: str, data: dict) -> None:
+async def handle_confirm_request(bot: Bot, owner_id: int, data: dict) -> None:
     """Разрушительное действие от локального мозга — всегда подтверждение
     в Telegram владельца (граница безопасности не зависит от канала)."""
     from db import add_eva_command
-    from eva_agent_registry import get_owner_id_for_agent
     from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-
-    owner_id = get_owner_id_for_agent(agent_id)
-    if owner_id is None:
-        return
 
     steps = data.get("local_steps") or []
     if not steps:
         return
     payload = {"steps": steps}
-    meta = None
+    command_text = None
     message_id = data.get("message_id")
-    if message_id:
-        meta = chat_state.get_message(message_id)
+    if is_chat_request_id(message_id):
+        try:
+            command_text = await get_chat_request_text(owner_id, message_id)
+        except Exception:
+            logger.exception("Не удалось загрузить запрос %s для подтверждения", message_id)
         if data.get("voice"):  # голос: результаты озвучивать
             payload["voice"] = True
 
     command_id = await add_eva_command(
         owner_id,
-        meta["command_text"] if meta else "действие с ПК",
+        command_text or "действие с ПК",
         action_json=json.dumps(payload),
         status="awaiting_confirmation",
     )

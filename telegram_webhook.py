@@ -1,28 +1,46 @@
 import asyncio
 import json
 import logging
+from typing import Any
 
-from aiogram import Bot
+from aiogram import Bot, Dispatcher
 from aiogram.methods import TelegramMethod
 from aiogram.types import Update
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiohttp import web
 
-from db import claim_telegram_webhook_update
+from db import (
+    enqueue_telegram_webhook_update,
+    finish_telegram_webhook_update,
+    take_telegram_webhook_update,
+)
 
 
 logger = logging.getLogger(__name__)
-CLAIM_TIMEOUT_SECONDS = 5
+QUEUE_DB_TIMEOUT_SECONDS = 5
+QUEUE_POLL_SECONDS = 5
+MAX_UPDATES_IN_FLIGHT = 4
+QUEUE_SHUTDOWN_GRACE_SECONDS = 10
 
 
 class TelegramWebhookHandler(SimpleRequestHandler):
-    """Регистрирует Update до ответа Telegram и передаёт его в aiogram один раз."""
+    """Подтверждает сохранённые события и передаёт их из PostgreSQL в aiogram."""
+
+    def __init__(self, dispatcher: Dispatcher, bot: Bot, secret_token: str, **data: Any):
+        super().__init__(dispatcher, bot, secret_token=secret_token, **data)
+        self._wake_queue = asyncio.Event()
+        self._queue_task: asyncio.Task[None] | None = None
+        self._stopping = False
+
+    async def start_queue(self, _app: web.Application) -> None:
+        self._queue_task = asyncio.create_task(self._consume_queue())
 
     async def _handle_request_background(self, bot: Bot, request: web.Request) -> web.Response:
         # SimpleRequestHandler уже проверил секрет вебхука.
         try:
-            payload = json.loads((await request.read()).decode("utf-8"))
-            update = Update.model_validate(payload, context={"bot": bot})
+            body = (await request.read()).decode("utf-8")
+            payload = json.loads(body)
+            Update.model_validate(payload, context={"bot": bot})
             update_id = payload["update_id"]
             if type(update_id) is not int or not 0 < update_id < 2**63:
                 raise ValueError("Некорректный update_id")
@@ -30,22 +48,76 @@ class TelegramWebhookHandler(SimpleRequestHandler):
             raise web.HTTPBadRequest(text="Некорректное событие Telegram") from None
 
         try:
-            async with asyncio.timeout(CLAIM_TIMEOUT_SECONDS):
-                is_new = await claim_telegram_webhook_update(bot.id, update_id)
+            async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
+                is_new = await enqueue_telegram_webhook_update(bot.id, update_id, body)
         except Exception:
-            logger.exception("Не удалось зарегистрировать событие Telegram %s", update_id)
+            logger.exception("Не удалось сохранить событие Telegram %s", update_id)
             raise web.HTTPServiceUnavailable() from None
 
         if is_new:
-            task = asyncio.create_task(self._dispatch_update(bot, update))
-            self._background_feed_update_tasks.add(task)
-            task.add_done_callback(self._background_feed_update_tasks.discard)
+            self._wake_queue.set()
         return web.json_response({})
 
-    async def _dispatch_update(self, bot: Bot, update: Update) -> None:
+    async def _consume_queue(self) -> None:
+        while not self._stopping:
+            self._wake_queue.clear()
+            if len(self._background_feed_update_tasks) < MAX_UPDATES_IN_FLIGHT:
+                try:
+                    async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
+                        queued = await take_telegram_webhook_update(self.bot.id)
+                except Exception:
+                    logger.exception("Не удалось прочитать очередь Telegram")
+                    await asyncio.sleep(QUEUE_POLL_SECONDS)
+                    continue
+                if queued is not None:
+                    task = asyncio.create_task(self._dispatch_update(*queued))
+                    self._background_feed_update_tasks.add(task)
+                    task.add_done_callback(self._update_done)
+                    continue
+
+            try:
+                async with asyncio.timeout(QUEUE_POLL_SECONDS):
+                    await self._wake_queue.wait()
+            except TimeoutError:
+                pass
+
+    def _update_done(self, task: asyncio.Task[None]) -> None:
+        self._background_feed_update_tasks.discard(task)
+        self._wake_queue.set()
+
+    async def _dispatch_update(self, update_id: int, body: str) -> None:
         try:
-            result = await self.dispatcher.feed_update(bot=bot, update=update, **self.data)
-            if isinstance(result, TelegramMethod):
-                await self.dispatcher.silent_call_request(bot=bot, result=result)
+            update = Update.model_validate(json.loads(body), context={"bot": self.bot})
+            if update.update_id != update_id:
+                raise ValueError("ID сохранённого события не совпадает с записью очереди")
+        except ValueError:
+            logger.error("Некорректное событие Telegram %s в очереди", update_id)
+        else:
+            try:
+                result = await self.dispatcher.feed_update(bot=self.bot, update=update, **self.data)
+                if isinstance(result, TelegramMethod):
+                    await self.dispatcher.silent_call_request(bot=self.bot, result=result)
+            except Exception:
+                logger.exception("Ошибка обработки события Telegram %s", update_id)
+
+        try:
+            async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
+                await finish_telegram_webhook_update(self.bot.id, update_id)
         except Exception:
-            logger.exception("Ошибка обработки события Telegram %s", update.update_id)
+            logger.exception("Не удалось отметить завершение события Telegram %s", update_id)
+
+    async def close(self) -> None:
+        self._stopping = True
+        self._wake_queue.set()
+        try:
+            if self._queue_task is not None:
+                await self._queue_task
+            if self._background_feed_update_tasks:
+                _, pending = await asyncio.wait(
+                    self._background_feed_update_tasks, timeout=QUEUE_SHUTDOWN_GRACE_SECONDS,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            await super().close()

@@ -1,11 +1,14 @@
 """SQL-тесты. MNEMONIC_TEST_DATABASE_URL указывает на локальную тестовую БД."""
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import asyncpg
 import pytest
@@ -13,8 +16,10 @@ import pytest_asyncio
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.base import StorageKey
+from pgvector.asyncpg import register_vector
 
 import db
+import db_migrations
 import fsm_storage
 from fsm_storage import PostgresStorage
 
@@ -47,10 +52,12 @@ async def postgres(monkeypatch):
             # Запросы приложения видят только тестовые таблицы в pg_temp.
             # Транзакция также фиксирует now() для проверки точных границ.
             await connection.execute("SET LOCAL search_path TO pg_temp")
+            checkout = asyncio.Lock()
 
             @asynccontextmanager
             async def acquire():
-                yield connection
+                async with checkout:
+                    yield connection
 
             monkeypatch.setattr(db, "_pool", SimpleNamespace(acquire=acquire))
             yield connection
@@ -58,6 +65,149 @@ async def postgres(monkeypatch):
             await transaction.rollback()
     finally:
         connection.terminate()
+
+
+@pytest_asyncio.fixture
+async def migration_postgres(postgres):
+    schema = f"eva_test_{uuid4().hex}"
+    await postgres.execute(f'CREATE SCHEMA "{schema}"')
+    search_path = await postgres.fetchval("""
+        SELECT format('%I,%I', $1::text, n.nspname)
+        FROM pg_extension AS ext
+        JOIN pg_namespace AS n ON n.oid = ext.extnamespace
+        WHERE ext.extname = 'vector'
+    """, schema)
+    await postgres.execute("SELECT set_config('search_path', $1, true)", search_path or schema)
+    return postgres
+
+
+@pytest.mark.asyncio
+async def test_migrations_bootstrap_empty_database_schema(migration_postgres):
+    conn = migration_postgres
+    vector_schema = await db_migrations.apply_migrations(conn)
+    await register_vector(conn, schema=vector_schema)
+
+    tables = await conn.fetch("""
+        SELECT relname, relrowsecurity FROM pg_class
+        WHERE relnamespace = current_schema()::regnamespace AND relkind = 'r'
+    """)
+    assert {row["relname"] for row in tables if row["relrowsecurity"]} == {
+        "eva_schema_migrations", "users", "memories", "reminders", "eva_commands",
+        "tasks", "task_counters", "chat_messages", "fsm_states", "telegram_webhook_updates",
+        "agent_chat_requests",
+    }
+
+    await db.add_user(11, {"timezone": "UTC"}, status="approved")
+    assert (await db.get_user(11))["eva_access"] == "none"
+    reminder_id = await db.add_reminder(11, "Пример", datetime.now(timezone.utc) - timedelta(hours=1))
+    assert [row["id"] for row in await db.get_due_reminders()] == [reminder_id]
+    command_id = await db.add_eva_command(11, "Пример команды", '{"action":"test"}')
+    assert (await db.get_eva_command(command_id))["status"] == "pending"
+    assert await db.add_single_task(11, "Первая задача") == 1
+    assert await db.enqueue_telegram_webhook_update(123, 456, '{"update_id":456}')
+
+    embedding = [1.0] + [0.0] * 767
+    message_id, _ = await db.add_chat_exchange(11, "Вопрос", "Ответ", 11, 12, 13, embedding, "тест")
+    distance = await conn.fetchval("""
+        SELECT m.embedding <=> $1
+        FROM memories AS m JOIN chat_messages AS c ON c.memory_id = m.id
+        WHERE c.id = $2
+    """, embedding, message_id)
+    assert distance == 0
+
+    assert await db_migrations.apply_migrations(conn) == vector_schema
+    assert await conn.fetchval("SELECT array_agg(version ORDER BY version) FROM eva_schema_migrations") == [1, 2, 3]
+    assert await conn.fetchval("SELECT count(*) FROM chat_messages") == 2
+    assert not await db.enqueue_telegram_webhook_update(123, 456, '{"update_id":456}')
+
+
+@pytest.mark.asyncio
+async def test_migrations_upgrade_legacy_tasks_and_history(migration_postgres):
+    conn = migration_postgres
+    await conn.execute("""
+        CREATE TABLE tasks (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            interval_minutes INTEGER DEFAULT 0,
+            created_at TIMESTAMPTZ DEFAULT now(),
+            user_seq INTEGER
+        );
+        INSERT INTO tasks (user_id, title, interval_minutes, user_seq)
+        VALUES (11, 'Существующая задача', 45, 2), (11, 'Без номера', 0, NULL);
+        CREATE TABLE chat_messages (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+            text TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        INSERT INTO chat_messages (user_id, role, text) VALUES (11, 'user', 'Старая реплика');
+    """)
+
+    await db_migrations.apply_migrations(conn)
+
+    rows = await conn.fetch("SELECT id, interval_minutes, user_seq FROM tasks ORDER BY id")
+    assert [(row["id"], row["interval_minutes"], row["user_seq"]) for row in rows] == [(1, 45, 2), (2, 0, 3)]
+    assert await db.add_single_task(11, "Новая задача") == 4
+    message = await conn.fetchrow("SELECT id, text, tg_chat_id, tg_message_id, memory_id FROM chat_messages")
+    assert tuple(message.values()) == (1, "Старая реплика", None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_migrations_roll_back_failed_schema_and_version(migration_postgres, monkeypatch):
+    conn = migration_postgres
+    migrations = db_migrations.MIGRATIONS
+
+    async def broken_migration(connection):
+        await connection.execute("CREATE TABLE migration_probe (id INTEGER PRIMARY KEY)")
+        await connection.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(db_migrations, "MIGRATIONS", (*migrations, (4, broken_migration)))
+    with pytest.raises(asyncpg.DivisionByZeroError):
+        await db_migrations.apply_migrations(conn)
+
+    assert await conn.fetchval("SELECT to_regclass('migration_probe')") is None
+    assert await conn.fetchval("SELECT to_regclass('eva_schema_migrations')") is None
+    monkeypatch.setattr(db_migrations, "MIGRATIONS", migrations)
+    await db_migrations.apply_migrations(conn)
+    assert await conn.fetchval("SELECT array_agg(version ORDER BY version) FROM eva_schema_migrations") == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("recurrence", "next_day"), [(None, 31), ("daily", 1), ("weekly", 7), ("monthly", 29)])
+async def test_claim_due_reminder_consumes_each_scheduled_slot_once(migration_postgres, recurrence, next_day):
+    await db_migrations.apply_migrations(migration_postgres)
+    await db.add_user(11)
+    scheduled_at = datetime(2024, 1, 31, 12, tzinfo=timezone.utc)
+    reminder_id = await db.add_reminder(11, "Пример", scheduled_at, recurrence)
+
+    assert await db.claim_due_reminder(reminder_id, scheduled_at)
+    assert not await db.claim_due_reminder(reminder_id, scheduled_at)
+    reminder, = await db.get_user_reminders(11)
+    assert reminder["is_sent"] is (recurrence is None)
+    assert reminder["notify_at"] == (
+        scheduled_at if recurrence is None else datetime(2024, 2, next_day, 12, tzinfo=timezone.utc)
+    )
+    if recurrence:
+        assert await db.claim_due_reminder(reminder_id, reminder["notify_at"])
+
+
+@pytest.mark.asyncio
+async def test_claim_due_reminder_skips_a_snoozed_or_deleted_slot(migration_postgres):
+    await db_migrations.apply_migrations(migration_postgres)
+    await db.add_user(11)
+    scheduled_at = await migration_postgres.fetchval("SELECT now() - INTERVAL '1 hour'")
+    reminder_id = await db.add_reminder(11, "Пример", scheduled_at)
+    await db.snooze_reminder(reminder_id)
+
+    assert not await db.claim_due_reminder(reminder_id, scheduled_at)
+    reminder, = await db.get_user_reminders(11)
+    assert not await db.claim_due_reminder(reminder_id, reminder["notify_at"])
+
+    assert await db.delete_reminder(reminder_id, 11)
+    assert not await db.claim_due_reminder(reminder_id, scheduled_at)
 
 
 @pytest.mark.asyncio
@@ -226,37 +376,65 @@ async def test_db_startup_also_cleans_old_fsm_states(postgres, monkeypatch):
         VALUES ('old', 'waiting', now() - interval '8 days')
     """)
     monkeypatch.setattr(db, "DATABASE_URL", "postgresql://test@127.0.0.1/test")
-    monkeypatch.setattr(db.asyncpg, "create_pool", AsyncMock(return_value=db.get_pool()))
-    monkeypatch.setattr(db, "create_tasks_table_if_not_exists", AsyncMock())
+    connection = SimpleNamespace(close=AsyncMock())
+    connect = AsyncMock(return_value=connection)
+    migrate = AsyncMock(return_value="extensions")
+    pool = db.get_pool()
+
+    async def create_pool(**kwargs):
+        migrate.assert_awaited_once_with(connection)
+        connection.close.assert_awaited_once_with()
+        assert kwargs["init"].keywords["schema"] == "extensions"
+        assert kwargs["statement_cache_size"] == 0
+        return pool
+
+    monkeypatch.setattr(db.asyncpg, "connect", connect)
+    monkeypatch.setattr(db, "apply_migrations", migrate)
+    monkeypatch.setattr(db.asyncpg, "create_pool", create_pool)
 
     await db.init_db()
 
+    connect.assert_awaited_once_with(dsn=db.DATABASE_URL, statement_cache_size=0)
     assert await postgres.fetchval("SELECT count(*) FROM fsm_states") == 0
-    assert await postgres.fetchval("SELECT count(*) FROM telegram_webhook_updates") == 0
 
 
 @pytest.mark.asyncio
-async def test_webhook_claim_is_scoped_to_bot_and_expires_after_48_hours(postgres):
-    await db.create_telegram_webhook_updates_table_if_not_exists()
-    await db.create_telegram_webhook_updates_table_if_not_exists()
-
-    assert await postgres.fetchval("""
-        SELECT relrowsecurity FROM pg_class WHERE oid = 'telegram_webhook_updates'::regclass
-    """)
-    assert await db.claim_telegram_webhook_update(bot_id=10, update_id=101)
-    assert await db.claim_telegram_webhook_update(bot_id=20, update_id=101)
-    assert await db.claim_telegram_webhook_update(bot_id=10, update_id=100)
-    await postgres.execute("""
+async def test_webhook_queue_is_scoped_to_bot_and_expires_after_48_hours(migration_postgres):
+    conn = migration_postgres
+    await db_migrations.apply_migrations(conn)
+    payload = '{"update_id":101}'
+    assert await db.enqueue_telegram_webhook_update(10, 101, payload)
+    assert await db.enqueue_telegram_webhook_update(20, 101, payload)
+    assert await db.enqueue_telegram_webhook_update(10, 100, '{"update_id":100}')
+    await conn.execute("""
         UPDATE telegram_webhook_updates SET received_at = now() - INTERVAL '49 hours'
         WHERE bot_id = 10 AND update_id = 101;
         UPDATE telegram_webhook_updates SET received_at = now() - INTERVAL '48 hours'
         WHERE bot_id = 10 AND update_id = 100;
     """)
-    assert not await db.claim_telegram_webhook_update(bot_id=10, update_id=101)
+    assert not await db.enqueue_telegram_webhook_update(10, 101, payload)
+    assert await db.take_telegram_webhook_update(10) == (100, '{"update_id":100}')
+    assert await db.take_telegram_webhook_update(10) is None
     assert await db.cleanup_telegram_webhook_updates() == 1
-    assert not await db.claim_telegram_webhook_update(bot_id=20, update_id=101)
-    assert not await db.claim_telegram_webhook_update(bot_id=10, update_id=100)
-    assert await db.claim_telegram_webhook_update(bot_id=10, update_id=101)
+    assert not await db.enqueue_telegram_webhook_update(20, 101, payload)
+    assert not await db.enqueue_telegram_webhook_update(10, 100, '{"update_id":100}')
+    assert await db.enqueue_telegram_webhook_update(10, 101, payload)
+    assert await db.take_telegram_webhook_update(20) == (101, payload)
+
+
+@pytest.mark.asyncio
+async def test_webhook_queue_upgrade_keeps_old_deduplication_marks(migration_postgres, monkeypatch):
+    conn = migration_postgres
+    with monkeypatch.context() as legacy:
+        legacy.setattr(db_migrations, "MIGRATIONS", db_migrations.MIGRATIONS[:1])
+        await db_migrations.apply_migrations(conn)
+    await conn.execute("INSERT INTO telegram_webhook_updates (bot_id, update_id) VALUES (10, 101)")
+
+    await db_migrations.apply_migrations(conn)
+
+    assert not await db.enqueue_telegram_webhook_update(10, 101, '{"update_id":101}')
+    assert await db.take_telegram_webhook_update(10) is None
+    assert await conn.fetchval("SELECT count(*) FROM telegram_webhook_updates") == 1
 
 
 @pytest.mark.asyncio
