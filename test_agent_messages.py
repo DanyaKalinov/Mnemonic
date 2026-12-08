@@ -10,7 +10,7 @@ import db
 import db_migrations
 import eva_engine
 import eva_ws
-from chat_state import create_chat_request
+from chat_state import ChatReply, create_chat_request
 from eva_engine import handle_chat_result, handle_confirm_request
 from eva_agent_registry import register_agent, unregister_agent, notify_app, notify_agent_reminder
 from test_postgres_maintenance import migration_postgres, postgres
@@ -27,10 +27,14 @@ class FakeBot:
 
     async def send_photo(self, chat_id, photo, caption=None, **kw):
         self.sent.append({"chat_id": chat_id, "photo": photo, "caption": caption, "kw": kw})
+        return SimpleNamespace(message_id=100 + len(self.sent))
 
 
 @pytest.mark.asyncio
-async def test_chat_result_after_websocket_reconnect_reaches_telegram_and_history_once(migration_postgres, monkeypatch):
+@pytest.mark.parametrize(("origin", "image_base64"), [("app", None), ("app", "aW1hZ2U="), ("telegram", None)])
+async def test_chat_result_reaches_expected_channels_once_after_reconnect(
+    migration_postgres, monkeypatch, origin, image_base64,
+):
     await db_migrations.apply_migrations(migration_postgres)
     await db.add_user(111, status="approved", role="owner")
     monkeypatch.setattr(eva_engine, "search_memory", AsyncMock(return_value=[]))
@@ -47,30 +51,76 @@ async def test_chat_result_after_websocket_reconnect_reaches_telegram_and_histor
     async with TestClient(TestServer(app())) as client:
         async with client.ws_connect("/ws/eva", headers=headers) as ws:
             assert (await ws.receive_json(timeout=2))["type"] == "chat_history"
-            await ws.send_json({"type": "chat", "text": "привет"})
+            if origin == "app":
+                await ws.send_json({"type": "chat", "text": "привет"})
+            else:
+                await eva_engine.relay_to_agent(bot, 111, "привет", AsyncMock(), "telegram", 33)
             question = await ws.receive_json(timeout=2)
             assert question["type"] == "chat_message" and question["role"] == "user"
             request = await ws.receive_json(timeout=2)
-            assert request["type"] == "chat" and request["history"] == []
+            assert request["type"] == "chat" and request["origin"] == origin and request["history"] == []
 
     result = {"type": "chat_result", "message_id": request["message_id"], "kind": "answer", "text": "Привет!"}
+    if image_base64:
+        result["image_base64"] = image_base64
     async with TestClient(TestServer(app())) as client:
         async with client.ws_connect("/ws/eva", headers=headers) as ws:
             assert (await ws.receive_json(timeout=2))["type"] == "chat_history"
             await ws.send_json(result)
             answer = await ws.receive_json(timeout=2)
-            assert answer["type"] == "chat_message" and answer["role"] == "assistant"
+            assert answer["type"] == "chat_message" and answer["role"] == "assistant" and answer["text"] == "Привет!"
+            if image_base64:
+                assert await ws.receive_json(timeout=2) == {
+                    "type": "chat_echo", "role": "system", "text": "Скриншот отправлен в Telegram.",
+                }
             await ws.send_json(result)
 
-    assert bot.sent == [{"chat_id": 111, "text": "Привет!", "kw": {}}]
-    bot.edit_message_reply_markup.assert_awaited_once()
-    keyboard = bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
-    assert keyboard.inline_keyboard[0][0].callback_data == f"forget:{question['id']}:{answer['id']}"
+    sent_to_telegram = origin == "telegram" or bool(image_base64)
+    if sent_to_telegram:
+        assert len(bot.sent) == 1
+        assert bot.sent[0]["chat_id"] == 111
+        if image_base64:
+            assert bot.sent[0]["photo"].data == b"image"
+            assert bot.sent[0]["caption"] == "Привет!"
+        else:
+            assert bot.sent[0]["text"] == "Привет!"
+        bot.edit_message_reply_markup.assert_awaited_once()
+        keyboard = bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+        assert keyboard.inline_keyboard[0][0].callback_data == f"forget:{question['id']}:{answer['id']}"
+    else:
+        assert bot.sent == []
+        bot.edit_message_reply_markup.assert_not_awaited()
+
     rows = await migration_postgres.fetch("SELECT role, text, tg_chat_id, tg_message_id FROM chat_messages ORDER BY id")
     assert [tuple(row.values()) for row in rows] == [
-        ("user", "привет", None, None),
-        ("assistant", "Привет!", 111, 101),
+        ("user", "привет", 111 if origin == "telegram" else None, 33 if origin == "telegram" else None),
+        ("assistant", "Привет!", 111 if sent_to_telegram else None, 101 if sent_to_telegram else None),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "text", "notice"), [
+    ("error", "Модель недоступна.", "⚠️ Модель недоступна."),
+    ("answer", " ", "⚠️ Ева вернула пустой ответ. Попробуй ещё раз."),
+])
+async def test_app_chat_result_without_reply_shows_notice_once(monkeypatch, kind, text, notice):
+    record_reply = AsyncMock(side_effect=[ChatReply("app", 1, None), None])
+    monkeypatch.setattr(eva_engine, "record_chat_reply", record_reply)
+    bot = FakeBot()
+    ws = FakeWS()
+    result = {"type": "chat_result", "message_id": 424242, "kind": kind, "text": text}
+
+    register_agent("test_app_chat", ws, 111)
+    try:
+        await handle_chat_result(bot, 111, result)
+        await handle_chat_result(bot, 111, result)
+    finally:
+        unregister_agent("test_app_chat")
+
+    assert [json.loads(payload) for payload in ws.sent] == [{"type": "chat_echo", "role": "system", "text": notice}]
+    assert record_reply.await_count == 2
+    record_reply.assert_awaited_with(111, 424242, None)
+    assert bot.sent == []
 
 
 @pytest.mark.asyncio

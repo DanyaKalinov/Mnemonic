@@ -252,6 +252,54 @@ async def test_task_creation_uses_existing_numbers_with_or_without_interval(post
 
 
 @pytest.mark.asyncio
+async def test_clearing_completed_tasks_compacts_numbers_and_preserves_task_ids(postgres):
+    await db.create_tasks_table_if_not_exists()
+    await db.add_tasks_batch(11, ["Первая", "Готовая", "Третья", "Четвёртая", "Последняя"])
+    await db.add_single_task(22, "Задача другого пользователя")
+    await postgres.execute("""
+        UPDATE tasks SET status = 'completed' WHERE user_id = 11 AND user_seq = 2;
+        UPDATE tasks SET user_seq = 8 WHERE user_id = 11 AND user_seq = 5;
+        UPDATE tasks SET user_seq = 20 WHERE user_id = 22;
+    """)
+    original_tasks = {task["title"]: task for task in await db.get_user_tasks(11)}
+    other_tasks = await db.get_user_tasks(22)
+
+    assert await db.clear_completed_tasks(11) == 1
+    tasks = sorted(await db.get_user_tasks(11), key=lambda task: task["user_seq"])
+    assert [(task["title"], task["user_seq"]) for task in tasks] == [
+        ("Первая", 1), ("Третья", 2), ("Четвёртая", 3), ("Последняя", 4),
+    ]
+    assert all(task["id"] == original_tasks[task["title"]]["id"] for task in tasks)
+    assert await db.get_user_tasks(22) == other_tasks
+    assert await postgres.fetchval("SELECT last_seq FROM task_counters WHERE user_id = 11") == 4
+    assert await db.clear_completed_tasks(11) == 0
+    assert await db.add_single_task(11, "Новая") == 5
+
+    assert await db.toggle_task_status(11, original_tasks["Третья"]["id"]) == "completed"
+    await postgres.execute("UPDATE tasks SET status = 'completed' WHERE user_id = 11")
+    assert await db.clear_completed_tasks(11) == 5
+    assert await postgres.fetchval("SELECT last_seq FROM task_counters WHERE user_id = 11") == 0
+    assert await db.add_single_task(11, "Новый список") == 1
+
+
+@pytest.mark.asyncio
+async def test_clearing_completed_tasks_rolls_back_delete_when_renumbering_fails(postgres):
+    await db.create_tasks_table_if_not_exists()
+    await db.add_tasks_batch(11, ["Первая", "Готовая", "Третья"])
+    await postgres.execute("""
+        UPDATE tasks SET status = 'completed' WHERE user_id = 11 AND user_seq = 2;
+        ALTER TABLE tasks ADD CHECK (title <> 'Третья' OR user_seq <> 2);
+    """)
+    original_tasks = sorted(await db.get_user_tasks(11), key=lambda task: task["id"])
+
+    with pytest.raises(asyncpg.CheckViolationError):
+        await db.clear_completed_tasks(11)
+
+    assert sorted(await db.get_user_tasks(11), key=lambda task: task["id"]) == original_tasks
+    assert await postgres.fetchval("SELECT last_seq FROM task_counters WHERE user_id = 11") == 3
+
+
+@pytest.mark.asyncio
 async def test_cleanup_commands_uses_status_and_last_update(postgres):
     await postgres.execute("""
         CREATE TEMP TABLE eva_commands (

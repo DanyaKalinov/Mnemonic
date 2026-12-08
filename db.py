@@ -480,14 +480,8 @@ async def create_tasks_table_if_not_exists() -> None:
         await create_tasks_schema(conn)
 
 
-async def _next_user_seq(conn, user_id: int) -> int:
-    """
-    Следующий номер задачи пользователя = MAX(user_seq) + 1 по существующим задачам
-    (при пустом списке — 1). Строка счётчика блокируется FOR UPDATE, чтобы два
-    параллельных добавления не получили один и тот же номер.
-    Вызывать только внутри транзакции.
-    """
-    # Гарантируем, что строка счётчика существует, и блокируем её
+async def _lock_task_counter(conn: asyncpg.Connection, user_id: int) -> None:
+    """Блокирует строку счётчика до конца транзакции добавления или очистки."""
     await conn.execute(
         """
         INSERT INTO task_counters (user_id, last_seq)
@@ -499,6 +493,11 @@ async def _next_user_seq(conn, user_id: int) -> int:
     await conn.fetchval(
         "SELECT last_seq FROM task_counters WHERE user_id = $1 FOR UPDATE", user_id
     )
+
+
+async def _next_user_seq(conn, user_id: int) -> int:
+    """Возвращает MAX(user_seq) + 1 внутри транзакции, при пустом списке — 1."""
+    await _lock_task_counter(conn, user_id)
     # Считаем от реально существующих задач, а не от «залипшего» счётчика
     next_seq = await conn.fetchval(
         "SELECT COALESCE(MAX(user_seq), 0) + 1 FROM tasks WHERE user_id = $1", user_id
@@ -591,12 +590,44 @@ async def edit_task_title(user_id: int, user_seq: int, new_title: str) -> bool:
 
 
 async def clear_completed_tasks(user_id: int) -> int:
-    """Удаляет все завершённые задачи пользователя."""
+    """Удаляет завершённые задачи и перенумеровывает оставшиеся в одной транзакции."""
     async with get_pool().acquire() as conn:
-        result = await conn.execute(
-            "DELETE FROM tasks WHERE user_id = $1 AND status = 'completed'", user_id
-        )
-    return int(result.split()[-1])
+        async with conn.transaction():
+            await _lock_task_counter(conn, user_id)
+            result = await conn.execute(
+                "DELETE FROM tasks WHERE user_id = $1 AND status = 'completed'", user_id
+            )
+            deleted_count = int(result.split()[-1])
+            if not deleted_count:
+                return 0
+
+            remaining = await conn.fetch(
+                """
+                SELECT id, user_seq FROM tasks WHERE user_id = $1
+                ORDER BY user_seq NULLS LAST, created_at, id
+                """,
+                user_id,
+            )
+            updates = []
+            increases = []
+            for position, task in enumerate(remaining, start=1):
+                old_number = task["user_seq"]
+                if old_number is None or old_number > position:
+                    updates.append((user_id, task["id"], position))
+                elif old_number < position:
+                    increases.append((user_id, task["id"], position))
+
+            # Уникальный индекс проверяется после каждого обновления.
+            # Уменьшаем номера по возрастанию, увеличиваем по убыванию.
+            updates.extend(reversed(increases))
+            if updates:
+                await conn.executemany(
+                    "UPDATE tasks SET user_seq = $3 WHERE user_id = $1 AND id = $2", updates
+                )
+            await conn.execute(
+                "UPDATE task_counters SET last_seq = $2 WHERE user_id = $1", user_id, len(remaining)
+            )
+            return deleted_count
 
 
 # ----- История диалога (контекст для Gemini и локального мозга) -----

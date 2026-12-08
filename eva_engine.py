@@ -24,7 +24,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 
 from ai_core import interpret_eva_command, ask_web, CHAT_HISTORY_LIMIT, CHAT_MESSAGE_MAX_CHARS
 from db import add_eva_command, add_chat_exchange, get_recent_chat_messages
-from eva_agent_registry import push_command_to_agents, get_user_agent, send_to_user_agent, speak_to_owner
+from eva_agent_registry import push_command_to_agents, get_user_agent, notify_app, send_to_user_agent, speak_to_owner
 from eva_command_parser import parse_eva_command, split_into_subcommands
 from chat_state import (
     create_chat_request, get_chat_request_text, is_chat_request_id, link_telegram_reply,
@@ -37,6 +37,7 @@ ReplyFunc = Callable[[str], Awaitable[Optional[Message]]]
 # Каналы, в которых "говорим" с агентом.
 _ORIGIN_TELEGRAM = "telegram"
 _ORIGIN_VOICE = "voice"
+_ORIGIN_APP = "app"
 CHAT_REQUEST_ERROR = "Не удалось отправить запрос Еве. Попробуй ещё раз."
 logger = logging.getLogger(__name__)
 
@@ -395,7 +396,12 @@ async def handle_chat_result(bot: Bot, owner_id: int, data: dict) -> None:
     if saved is None:
         return
 
-    sent = await _deliver_text(bot, owner_id, shown_text, data.get("image_base64"))
+    from_app = saved.origin == _ORIGIN_APP
+    image_base64 = data.get("image_base64")
+    sent = None
+    if not from_app or image_base64:
+        sent = await _deliver_text(bot, owner_id, shown_text, image_base64)
+
     assistant_row_id = saved.assistant_message_id
     if assistant_row_id is not None:
         if sent is not None:
@@ -409,6 +415,13 @@ async def handle_chat_result(bot: Bot, owner_id: int, data: dict) -> None:
             except Exception:
                 logger.exception("Не удалось привязать сообщение Telegram к ответу на запрос %s", message_id)
         await _notify_chat_message(owner_id, assistant_row_id, "assistant", raw_text)
+    elif from_app and (kind == "error" or not image_base64):
+        notice = shown_text if raw_text.strip() else "⚠️ Ева вернула пустой ответ. Попробуй ещё раз."
+        await notify_app(owner_id, "system", notice)
+
+    if from_app and image_base64:
+        notice = "Скриншот отправлен в Telegram." if sent else "⚠️ Не удалось отправить скриншот в Telegram."
+        await notify_app(owner_id, "system", notice)
 
     if saved.origin == _ORIGIN_VOICE:
         await speak_to_owner(owner_id, shown_text)

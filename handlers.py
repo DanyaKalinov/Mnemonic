@@ -148,7 +148,7 @@ def render_dashboard_text(tasks: list[dict], filter_type: str = "all") -> str:
         if is_done:
             title = f"<s>{title}</s>"
 
-        # Один стабильный номер на пользователя: #1, #2, #3...
+        # Номер в списке задач пользователя.
         task_lines.append(f"{status_icon} #{user_seq} — {title}")
 
     return summary + "\n\n" + "\n".join(task_lines)
