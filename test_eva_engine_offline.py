@@ -12,8 +12,10 @@ from aiogram.types import Message
 
 import ai_core
 import db
+import db_migrations
 import eva_engine
-from test_postgres_maintenance import postgres
+from telegram_copy_deletion import dispatch_pending_copy_deletions
+from test_postgres_maintenance import migration_postgres, postgres
 
 
 @pytest.fixture
@@ -134,15 +136,15 @@ def test_offline_answer_is_delivered_even_if_saving_fails(env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_offline_eva_command_links_pair_and_forget_removes_both_messages(postgres, monkeypatch):
+async def test_offline_eva_command_links_pair_and_forget_removes_both_messages(migration_postgres, monkeypatch):
     import handlers
 
-    await db.create_chat_history_table_if_not_exists()
-    await postgres.execute("CREATE TEMP TABLE memories (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL)")
+    conn = migration_postgres
+    await db_migrations.apply_migrations(conn)
     monkeypatch.setattr(handlers, "can_use_eva", AsyncMock(return_value=True))
     monkeypatch.setattr(eva_engine, "is_agent_online", lambda user_id: False)
     monkeypatch.setattr(eva_engine, "ask_web", AsyncMock(return_value="Солнечно"))
-    bot = SimpleNamespace(delete_messages=AsyncMock())
+    bot = SimpleNamespace(delete_messages=AsyncMock(return_value=True))
     sent = MagicMock(spec=Message)
     sent.chat = SimpleNamespace(id=1)
     sent.message_id = 11
@@ -156,7 +158,7 @@ async def test_offline_eva_command_links_pair_and_forget_removes_both_messages(p
     await handlers.cmd_eva(message)
 
     message.answer.assert_awaited_once_with("🌐 Солнечно")
-    rows = await postgres.fetch("SELECT id, text, tg_chat_id, tg_message_id FROM chat_messages ORDER BY id")
+    rows = await conn.fetch("SELECT id, text, tg_chat_id, tg_message_id FROM chat_messages ORDER BY id")
     assert [(row["text"], row["tg_chat_id"], row["tg_message_id"]) for row in rows] == [
         ("узнай погоду", 1, 10), ("Солнечно", 1, 11),
     ]
@@ -169,7 +171,9 @@ async def test_offline_eva_command_links_pair_and_forget_removes_both_messages(p
 
     await handlers.handle_forget(callback)
 
-    assert await postgres.fetchval("SELECT count(*) FROM chat_messages") == 0
+    assert await conn.fetchval("SELECT count(*) FROM chat_messages") == 0
+    bot.delete_messages.assert_not_awaited()
+    await dispatch_pending_copy_deletions(bot)
     bot.delete_messages.assert_awaited_once_with(1, [10, 11])
     callback.answer.assert_awaited_once()
 

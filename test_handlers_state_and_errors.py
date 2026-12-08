@@ -5,8 +5,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiogram.dispatcher.event.bases import SkipHandler
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import DeleteMessages
 from aiogram.types import Message
 
 from db import ChatDeletion
@@ -131,23 +129,20 @@ def _deletion_callback(data, chat_id=1):
     return callback
 
 
-def test_forget_deletes_selected_turn_and_reports_telegram_failure(monkeypatch):
+def test_forget_queues_confirmed_copy_and_reports_unlinked_message(monkeypatch):
     callback = _deletion_callback("forget:100:101")
-    callback.bot.delete_messages.side_effect = TelegramBadRequest(
-        method=DeleteMessages(chat_id=1, message_ids=[10, 11]),
-        message="message can't be deleted",
-    )
-    delete = AsyncMock(return_value=ChatDeletion([100, 101], [10, 11], 1))
+    delete = AsyncMock(return_value=ChatDeletion([100, 101], [11], 1, [100]))
     notify = AsyncMock()
     monkeypatch.setattr(handlers, "delete_dialog_data", delete)
     monkeypatch.setattr(handlers, "send_to_user_agent", notify)
 
     asyncio.run(handlers.handle_forget(callback))
 
-    delete.assert_awaited_once_with(1, [100, 101])
-    callback.bot.delete_messages.assert_awaited_once_with(1, [10, 11])
+    delete.assert_awaited_once_with(1, [100, 101], callback_copy=(101, 11, callback.message.date))
+    callback.bot.delete_messages.assert_not_awaited()
     notify.assert_awaited_once_with(1, {"type": "chat_deleted", "ids": [100, 101]})
     assert "Связанная память тоже удалена" in callback.answer.call_args.args[0]
+    assert "поставлены в очередь" in callback.answer.call_args.args[0]
     assert callback.answer.call_args.kwargs["show_alert"] is True
 
 
@@ -181,15 +176,15 @@ def test_clear_requests_new_consent_for_all_memory(monkeypatch):
 
 def test_clear_deletes_all_dialog_data_and_leaves_confirm_message(monkeypatch):
     callback = _deletion_callback("clear_confirm:v2")
-    delete = AsyncMock(return_value=ChatDeletion([100, 101, 102], [10, 11], 4))
+    delete = AsyncMock(return_value=ChatDeletion([100, 101, 102], [10], 4, [102]))
     notify = AsyncMock()
     monkeypatch.setattr(handlers, "delete_dialog_data", delete)
     monkeypatch.setattr(handlers, "send_to_user_agent", notify)
 
     asyncio.run(handlers.handle_clear_confirm(callback))
 
-    delete.assert_awaited_once_with(1)
-    callback.bot.delete_messages.assert_awaited_once_with(1, [10])
+    delete.assert_awaited_once_with(1, keep_telegram_id=11)
+    callback.bot.delete_messages.assert_not_awaited()
     notify.assert_awaited_once_with(1, {"type": "chat_cleared"})
     status = callback.message.edit_text.call_args.args[0]
     assert "вся память Евы очищены" in status

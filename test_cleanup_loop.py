@@ -23,11 +23,15 @@ async def test_cleanup_loop_runs_other_steps_and_retries_after_failure(server, m
     cleanup_messages = AsyncMock(return_value=3)
     cleanup_fsm = AsyncMock(side_effect=[4, 0])
     cleanup_webhook = AsyncMock(side_effect=[5, 0])
+    cleanup_deliveries = AsyncMock(side_effect=[1, 0])
+    cleanup_copy_deletions = AsyncMock(side_effect=[2, 0])
     sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
     monkeypatch.setattr(server, "cleanup_eva_commands", cleanup_commands)
     monkeypatch.setattr(server, "cleanup_chat_messages", cleanup_messages)
     monkeypatch.setattr(server, "cleanup_fsm_states", cleanup_fsm)
     monkeypatch.setattr(server, "cleanup_telegram_webhook_updates", cleanup_webhook)
+    monkeypatch.setattr(server, "cleanup_telegram_deliveries", cleanup_deliveries)
+    monkeypatch.setattr(server, "cleanup_telegram_copy_deletions", cleanup_copy_deletions)
     monkeypatch.setattr(server, "asyncio", SimpleNamespace(sleep=sleep))
 
     with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
@@ -37,16 +41,22 @@ async def test_cleanup_loop_runs_other_steps_and_retries_after_failure(server, m
     assert cleanup_messages.await_count == 2
     assert cleanup_fsm.await_count == 2
     assert cleanup_webhook.await_count == 2
+    assert cleanup_deliveries.await_count == 2
+    assert cleanup_copy_deletions.await_count == 2
     assert sleep.await_args_list == [call(6 * 60 * 60), call(6 * 60 * 60)]
     assert caplog.messages == [
         "Ошибка очистки БД: eva_commands",
         "Очистка БД: chat_messages -3",
         "Очистка БД: fsm_states -4",
         "Очистка БД: telegram_webhook_updates -5",
+        "Очистка БД: agent_telegram_deliveries -1",
+        "Очистка БД: telegram_copy_deletions -2",
         "Очистка БД: eva_commands -2",
         "Очистка БД: chat_messages -3",
         "Очистка БД: fsm_states -0",
         "Очистка БД: telegram_webhook_updates -0",
+        "Очистка БД: agent_telegram_deliveries -0",
+        "Очистка БД: telegram_copy_deletions -0",
     ]
 
 
@@ -156,6 +166,6 @@ async def test_startup_keeps_pending_telegram_updates(server, monkeypatch, capsy
 
     init_db.assert_awaited_once_with()
     bot.set_webhook.assert_awaited_once_with(
-        url=url, secret_token="test_secret", drop_pending_updates=False,
+        url=url, secret_token="test_secret", drop_pending_updates=False, max_connections=1,
     )
     assert "Событий Telegram в очереди: 4" in capsys.readouterr().out

@@ -27,10 +27,11 @@ from db import add_eva_command, add_chat_exchange, get_recent_chat_messages
 from eva_agent_registry import push_command_to_agents, get_user_agent, notify_app, send_to_user_agent, speak_to_owner
 from eva_command_parser import parse_eva_command, split_into_subcommands
 from chat_state import (
-    create_chat_request, get_chat_request_text, is_chat_request_id, link_telegram_reply,
+    create_chat_request, get_chat_request_text, is_chat_request_id,
     record_chat_reply,
 )
 from memory import search_memory
+from telegram_delivery import build_forget_keyboard, deliver_telegram_reply
 
 ReplyFunc = Callable[[str], Awaitable[Optional[Message]]]
 
@@ -58,18 +59,6 @@ def is_error_reply(text: Optional[str]) -> bool:
 def is_agent_online(user_id: int) -> bool:
     """Есть ли у этого пользователя подключённый desktop-агент."""
     return get_user_agent(user_id) is not None
-
-
-def build_forget_keyboard(user_row_id: int, assistant_row_id: int) -> InlineKeyboardMarkup:
-    """Кнопка «🗑 Забыть» под ответом Евы.
-    Формат callback_data: forget:<id реплики пользователя или 0>:<id ответа Евы>
-    (обработчик — handle_forget в handlers.py)."""
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="🗑 Забыть",
-            callback_data=f"forget:{user_row_id or 0}:{assistant_row_id}",
-        ),
-    ]])
 
 
 async def load_history_for_agent(user_id: int) -> list[dict]:
@@ -361,24 +350,6 @@ async def process_eva_command(
 # Обратная доставка от агента — chat_result / confirm_request / cloud_action
 # ---------------------------------------------------------------------------
 
-async def _deliver_text(
-    bot: Bot, user_id: int, text: str, image_base64: Optional[str] = None
-) -> Optional[Message]:
-    """Отправляет итог чата пользователю в Telegram (единая точка для
-    chat_result). Возвращает отправленное сообщение (нужен его id для кнопки
-    «Забыть») или None, если отправка не удалась."""
-    from aiogram.types import BufferedInputFile
-    try:
-        if image_base64:
-            import base64
-            photo = BufferedInputFile(base64.b64decode(image_base64), filename="screenshot.png")
-            return await bot.send_photo(user_id, photo=photo, caption=text or "Ева")
-        return await bot.send_message(user_id, text or "Ева")
-    except Exception as e:
-        print(f"⚠️ Не удалось доставить chat_result пользователю {user_id}: {e}", flush=True)
-        return None
-
-
 async def handle_chat_result(bot: Bot, owner_id: int, data: dict) -> None:
     message_id = data.get("message_id")
     if not is_chat_request_id(message_id):
@@ -387,41 +358,31 @@ async def handle_chat_result(bot: Bot, owner_id: int, data: dict) -> None:
     raw_text = str(data.get("text") or "")
     shown_text = f"⚠️ {raw_text}" if kind == "error" else raw_text
     history_text = raw_text if kind != "error" and raw_text.strip() else None
+    image = data.get("image_base64")
+    image_base64 = image if isinstance(image, str) else None
 
     try:
-        saved = await record_chat_reply(owner_id, message_id, history_text)
+        saved = await record_chat_reply(
+            owner_id, message_id, history_text, telegram_text=shown_text, image_base64=image_base64,
+        )
     except Exception:
         logger.exception("Не удалось сохранить ответ агента на запрос %s", message_id)
         return
     if saved is None:
         return
 
-    from_app = saved.origin == _ORIGIN_APP
-    image_base64 = data.get("image_base64")
-    sent = None
-    if not from_app or image_base64:
-        sent = await _deliver_text(bot, owner_id, shown_text, image_base64)
-
     assistant_row_id = saved.assistant_message_id
     if assistant_row_id is not None:
-        if sent is not None:
-            try:
-                if await link_telegram_reply(owner_id, assistant_row_id, sent.message_id):
-                    await bot.edit_message_reply_markup(
-                        chat_id=owner_id,
-                        message_id=sent.message_id,
-                        reply_markup=build_forget_keyboard(saved.user_message_id, assistant_row_id),
-                    )
-            except Exception:
-                logger.exception("Не удалось привязать сообщение Telegram к ответу на запрос %s", message_id)
         await _notify_chat_message(owner_id, assistant_row_id, "assistant", raw_text)
-    elif from_app and (kind == "error" or not image_base64):
+    elif saved.origin == _ORIGIN_APP and (kind == "error" or not image_base64):
         notice = shown_text if raw_text.strip() else "⚠️ Ева вернула пустой ответ. Попробуй ещё раз."
         await notify_app(owner_id, "system", notice)
 
-    if from_app and image_base64:
-        notice = "Скриншот отправлен в Telegram." if sent else "⚠️ Не удалось отправить скриншот в Telegram."
-        await notify_app(owner_id, "system", notice)
+    if saved.telegram_queued:
+        try:
+            await deliver_telegram_reply(bot, message_id)
+        except Exception:
+            logger.exception("Не удалось обработать очередь доставки для запроса %s", message_id)
 
     if saved.origin == _ORIGIN_VOICE:
         await speak_to_owner(owner_id, shown_text)

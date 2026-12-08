@@ -34,6 +34,10 @@ from bot_commands import set_default_commands, sync_commands_for_user
 # FSM-состояния хранятся в PostgreSQL и переживают деплой (вместо MemoryStorage)
 from fsm_storage import PostgresStorage
 from telegram_webhook import TelegramWebhookHandler
+from chat_state import cleanup_telegram_deliveries
+from service_health import register_readiness_route
+from telegram_copy_deletion import cleanup_telegram_copy_deletions, dispatch_pending_copy_deletions
+from telegram_delivery import dispatch_pending_telegram_replies
 
 logging.basicConfig(level=logging.INFO)
 
@@ -184,6 +188,8 @@ async def cleanup_loop():
         ("chat_messages", cleanup_chat_messages),
         ("fsm_states", cleanup_fsm_states),
         ("telegram_webhook_updates", cleanup_telegram_webhook_updates),
+        ("agent_telegram_deliveries", cleanup_telegram_deliveries),
+        ("telegram_copy_deletions", cleanup_telegram_copy_deletions),
     )
     while True:
         for table, cleanup in cleanup_steps:
@@ -257,6 +263,7 @@ async def on_startup(bot: Bot):
         url=webhook_url,
         secret_token=WEBHOOK_SECRET,
         drop_pending_updates=False,
+        max_connections=1,
     )
     print(f"🚀 Бот Ева запущен, webhook: {webhook_url}", flush=True)
 
@@ -310,6 +317,51 @@ async def health(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
+def create_app(bot: Bot, dp: Dispatcher) -> web.Application:
+    app = web.Application()
+    app["bot"] = bot  # нужен внутри eva_ws.py, чтобы слать уведомления владельцу
+    app.router.add_get("/health", health)
+    app.router.add_get("/ws/eva", eva_ws_handler)
+    webhook = TelegramWebhookHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=WEBHOOK_SECRET,
+    )
+    webhook.register(app, path=WEBHOOK_PATH)
+
+    workers: dict[str, asyncio.Task[None]] = {}
+
+    def is_worker_running(name: str) -> bool:
+        worker = workers.get(name)
+        return worker is not None and not worker.done() and not worker.cancelling()
+
+    async def start_telegram_workers(_app: web.Application) -> None:
+        workers["delivery"] = asyncio.create_task(
+            _run_background_loop(bot, dispatch_pending_telegram_replies, 5, "доставки ответов в Telegram"),
+        )
+        workers["deletion"] = asyncio.create_task(
+            _run_background_loop(bot, dispatch_pending_copy_deletions, 5, "удаления копий Telegram"),
+        )
+
+    async def stop_telegram_workers(_app: web.Application) -> None:
+        for worker in workers.values():
+            worker.cancel()
+        await asyncio.gather(*workers.values(), return_exceptions=True)
+
+    app.on_shutdown.append(stop_telegram_workers)
+    setup_application(app, dp, bot=bot)
+    # Сначала выполняется on_startup с миграциями, затем читается очередь.
+    app.on_startup.append(webhook.start_queue)
+    app.on_startup.append(start_telegram_workers)
+
+    register_readiness_route(
+        app, bot.id, webhook_running=webhook.is_queue_running,
+        delivery_running=lambda: is_worker_running("delivery"),
+        deletion_running=lambda: is_worker_running("deletion"),
+    )
+    return app
+
+
 # === ГЛАВНАЯ ФУНКЦИЯ ===
 def main():
     bot = Bot(token=BOT_TOKEN)
@@ -329,23 +381,7 @@ def main():
         asyncio.create_task(cleanup_loop())
 
     dp.startup.register(start_reminders)
-
-    app = web.Application()
-    app["bot"] = bot  # нужен внутри eva_ws.py, чтобы слать уведомления владельцу
-    app.router.add_get("/health", health)
-    app.router.add_get("/ws/eva", eva_ws_handler)
-    webhook = TelegramWebhookHandler(
-        dispatcher=dp,
-        bot=bot,
-        secret_token=WEBHOOK_SECRET,
-    )
-    webhook.register(app, path=WEBHOOK_PATH)
-
-    setup_application(app, dp, bot=bot)
-    # Сначала выполняется on_startup с миграциями, затем читается очередь.
-    app.on_startup.append(webhook.start_queue)
-
-    web.run_app(app, host=WEB_SERVER_HOST, port=WEB_SERVER_PORT)
+    web.run_app(create_app(bot, dp), host=WEB_SERVER_HOST, port=WEB_SERVER_PORT)
 
 
 if __name__ == "__main__":

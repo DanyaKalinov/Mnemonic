@@ -4,12 +4,11 @@ import os
 import random
 import re
 import tempfile
-from datetime import datetime, timedelta, timezone, time
+from datetime import datetime, timezone, time
 from typing import Optional
 from zoneinfo import ZoneInfo
 from aiogram import Router, F, types, Bot
 from aiogram.dispatcher.event.bases import SkipHandler
-from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, StateFilter
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
@@ -41,6 +40,7 @@ from task_reminder_parser import (
 from memory import add_memory, save_chat_exchange
 from ai_core import get_ai_response, describe_image, transcribe_voice, summarize_for_digest
 from eva_agent_registry import is_agent_connected, push_command_to_agents, send_to_user_agent
+from telegram_copy_deletion import describe_copy_deletion
 from eva_engine import process_eva_command, build_forget_keyboard, is_error_reply
 from bot_commands import sync_commands_for_user
 
@@ -783,17 +783,6 @@ async def cmd_digest(message: Message):
 
 
 # ----- Удаление истории и памяти -----
-async def _delete_telegram_messages(bot: Bot, chat_id: int, ids: list[int]) -> bool:
-    removed = True
-    for start in range(0, len(ids), 100):
-        try:
-            await bot.delete_messages(chat_id, ids[start:start + 100])
-        except TelegramAPIError as exc:
-            logger.warning("Часть сообщений не удалена из Telegram (%s)", type(exc).__name__)
-            removed = False
-    return removed
-
-
 @router.callback_query(F.data.startswith("forget:"))
 async def handle_forget(callback: CallbackQuery):
     """Удаляет выбранные реплики и привязанные к ним записи памяти."""
@@ -805,34 +794,31 @@ async def handle_forget(callback: CallbackQuery):
     try:
         _, user_row, assistant_row = callback.data.split(":")
         user_row_id, assistant_row_id = int(user_row), int(assistant_row)
-        if user_row_id < 0 or assistant_row_id <= 0:
+        if not 0 <= user_row_id < 2**63 or not 0 < assistant_row_id < 2**63:
             raise ValueError
     except ValueError:
         await callback.answer("Кнопка устарела.", show_alert=True)
         return
 
     ids = [user_row_id, assistant_row_id] if user_row_id else [assistant_row_id]
-    result = await delete_dialog_data(user_id, ids)
+    result = await delete_dialog_data(
+        user_id, ids, callback_copy=(assistant_row_id, message.message_id, message.date),
+    )
     if not result.message_ids:
         await callback.answer("Эти реплики уже удалены.")
         return
 
-    to_delete = set(result.telegram_ids)
-    # Сообщение с кнопкой известно даже для старых записей без привязки к чату.
-    if assistant_row_id in result.message_ids and message.date > datetime.now(timezone.utc) - timedelta(hours=48):
-        to_delete.add(message.message_id)
-    removed = await _delete_telegram_messages(callback.bot, user_id, sorted(to_delete))
     await send_to_user_agent(user_id, {"type": "chat_deleted", "ids": result.message_ids})
 
     status = "Реплики удалены из истории Евы."
     if result.memories_deleted:
         status += " Связанная память тоже удалена."
     elif user_row_id in result.message_ids:
-        status += " Если старая запись осталась в /memory, её можно удалить там."
-    partial = not removed or len(to_delete) < len(result.message_ids)
-    if partial:
-        status += " Оставшиеся сообщения можно удалить в Telegram вручную."
-    await callback.answer(status, show_alert=partial)
+        status += " Старые записи памяти можно удалить в /memory."
+    await callback.answer(
+        f"{status} {describe_copy_deletion(result)}".strip(),
+        show_alert=bool(result.unavailable_telegram_copies),
+    )
 
 
 @router.message(Command("clear"))
@@ -846,7 +832,8 @@ async def cmd_clear(message: Message):
     ]])
     await message.answer(
         "Стереть историю диалога и все записи памяти из /memory, включая PDF, фото и голосовые?\n"
-        "Задачи и напоминания сохранятся. В Telegram бот может удалять сообщения только за последние 48 часов.",
+        "Задачи и напоминания сохранятся. Бот может удалить связанные сообщения из личного чата за последние 48 часов. "
+        "Старые сообщения и копии без привязки можно удалить в Telegram вручную.",
         reply_markup=keyboard,
     )
 
@@ -871,15 +858,10 @@ async def handle_clear_confirm(callback: CallbackQuery):
         await callback.answer("Очистка доступна в личном чате с Евой.", show_alert=True)
         return
 
-    result = await delete_dialog_data(user_id)
-    to_delete = [tg_id for tg_id in result.telegram_ids if tg_id != message.message_id]
-    removed = await _delete_telegram_messages(callback.bot, user_id, to_delete)
+    result = await delete_dialog_data(user_id, keep_telegram_id=message.message_id)
     await send_to_user_agent(user_id, {"type": "chat_cleared"})
 
-    status = "История диалога и вся память Евы очищены."
-    if not removed or len(to_delete) < len(result.message_ids):
-        status += " Оставшиеся сообщения можно удалить в Telegram вручную."
-    await message.edit_text(status)
+    await message.edit_text(f"История диалога и вся память Евы очищены. {describe_copy_deletion(result)}".strip())
     await callback.answer()
 
 

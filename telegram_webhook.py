@@ -10,6 +10,9 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiohttp import web
 
 from db import (
+    TELEGRAM_WEBHOOK_PROCESSING_SECONDS,
+    TelegramWebhookClaim,
+    begin_telegram_webhook_update,
     enqueue_telegram_webhook_update,
     finish_telegram_webhook_update,
     take_telegram_webhook_update,
@@ -35,21 +38,31 @@ class TelegramWebhookHandler(SimpleRequestHandler):
     async def start_queue(self, _app: web.Application) -> None:
         self._queue_task = asyncio.create_task(self._consume_queue())
 
+    def is_queue_running(self) -> bool:
+        return (
+            not self._stopping and self._queue_task is not None
+            and not self._queue_task.done() and not self._queue_task.cancelling()
+        )
+
     async def _handle_request_background(self, bot: Bot, request: web.Request) -> web.Response:
         # SimpleRequestHandler уже проверил секрет вебхука.
         try:
             body = (await request.read()).decode("utf-8")
             payload = json.loads(body)
-            Update.model_validate(payload, context={"bot": bot})
+            update = Update.model_validate(payload, context={"bot": bot})
             update_id = payload["update_id"]
             if type(update_id) is not int or not 0 < update_id < 2**63:
                 raise ValueError("Некорректный update_id")
         except ValueError:
             raise web.HTTPBadRequest(text="Некорректное событие Telegram") from None
 
+        event = update.message or update.callback_query
+        user = event.from_user if event is not None else None
         try:
             async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
-                is_new = await enqueue_telegram_webhook_update(bot.id, update_id, body)
+                is_new = await enqueue_telegram_webhook_update(
+                    bot.id, update_id, body, user_id=user.id if user is not None else None,
+                )
         except Exception:
             logger.exception("Не удалось сохранить событие Telegram %s", update_id)
             raise web.HTTPServiceUnavailable() from None
@@ -62,6 +75,8 @@ class TelegramWebhookHandler(SimpleRequestHandler):
         while not self._stopping:
             self._wake_queue.clear()
             if len(self._background_feed_update_tasks) < MAX_UPDATES_IN_FLIGHT:
+                # Отсчитываем срок до запроса к БД, чтобы обработчик вышел до снятия блокировки очереди.
+                deadline = asyncio.get_running_loop().time() + TELEGRAM_WEBHOOK_PROCESSING_SECONDS
                 try:
                     async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
                         queued = await take_telegram_webhook_update(self.bot.id)
@@ -70,7 +85,7 @@ class TelegramWebhookHandler(SimpleRequestHandler):
                     await asyncio.sleep(QUEUE_POLL_SECONDS)
                     continue
                 if queued is not None:
-                    task = asyncio.create_task(self._dispatch_update(*queued))
+                    task = asyncio.create_task(self._dispatch_update(queued, deadline=deadline))
                     self._background_feed_update_tasks.add(task)
                     task.add_done_callback(self._update_done)
                     continue
@@ -85,26 +100,40 @@ class TelegramWebhookHandler(SimpleRequestHandler):
         self._background_feed_update_tasks.discard(task)
         self._wake_queue.set()
 
-    async def _dispatch_update(self, update_id: int, body: str) -> None:
+    async def _dispatch_update(self, claim: TelegramWebhookClaim, *, deadline: float) -> None:
+        completed = False
         try:
-            update = Update.model_validate(json.loads(body), context={"bot": self.bot})
-            if update.update_id != update_id:
+            async with asyncio.timeout_at(deadline):
+                completed = await self._process_update(claim)
+        except TimeoutError:
+            logger.error("Истёк срок обработки события Telegram %s", claim.update_id)
+        except Exception:
+            logger.exception("Ошибка обработки события Telegram %s", claim.update_id)
+        finally:
+            try:
+                async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
+                    await finish_telegram_webhook_update(
+                        self.bot.id, claim, completed=completed, retry_delay_seconds=QUEUE_POLL_SECONDS,
+                    )
+            except Exception:
+                logger.exception("Не удалось освободить очередь после события Telegram %s", claim.update_id)
+
+    async def _process_update(self, claim: TelegramWebhookClaim) -> bool:
+        try:
+            update = Update.model_validate(json.loads(claim.payload), context={"bot": self.bot})
+            if update.update_id != claim.update_id:
                 raise ValueError("ID сохранённого события не совпадает с записью очереди")
         except ValueError:
-            logger.error("Некорректное событие Telegram %s в очереди", update_id)
-        else:
-            try:
-                result = await self.dispatcher.feed_update(bot=self.bot, update=update, **self.data)
-                if isinstance(result, TelegramMethod):
-                    await self.dispatcher.silent_call_request(bot=self.bot, result=result)
-            except Exception:
-                logger.exception("Ошибка обработки события Telegram %s", update_id)
+            logger.error("Некорректное событие Telegram %s в очереди", claim.update_id)
+            return True
 
-        try:
-            async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
-                await finish_telegram_webhook_update(self.bot.id, update_id)
-        except Exception:
-            logger.exception("Не удалось отметить завершение события Telegram %s", update_id)
+        async with asyncio.timeout(QUEUE_DB_TIMEOUT_SECONDS):
+            if not await begin_telegram_webhook_update(self.bot.id, claim):
+                return False
+        result = await self.dispatcher.feed_update(bot=self.bot, update=update, **self.data)
+        if isinstance(result, TelegramMethod):
+            await self.dispatcher.silent_call_request(bot=self.bot, result=result)
+        return True
 
     async def close(self) -> None:
         self._stopping = True

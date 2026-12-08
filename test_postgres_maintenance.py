@@ -94,7 +94,7 @@ async def test_migrations_bootstrap_empty_database_schema(migration_postgres):
     assert {row["relname"] for row in tables if row["relrowsecurity"]} == {
         "eva_schema_migrations", "users", "memories", "reminders", "eva_commands",
         "tasks", "task_counters", "chat_messages", "fsm_states", "telegram_webhook_updates",
-        "agent_chat_requests",
+        "agent_chat_requests", "agent_telegram_deliveries", "telegram_copy_deletions", "telegram_delivery_cancellations",
     }
 
     await db.add_user(11, {"timezone": "UTC"}, status="approved")
@@ -116,7 +116,7 @@ async def test_migrations_bootstrap_empty_database_schema(migration_postgres):
     assert distance == 0
 
     assert await db_migrations.apply_migrations(conn) == vector_schema
-    assert await conn.fetchval("SELECT array_agg(version ORDER BY version) FROM eva_schema_migrations") == [1, 2, 3]
+    assert await conn.fetchval("SELECT array_agg(version ORDER BY version) FROM eva_schema_migrations") == [1, 2, 3, 4, 5, 6]
     assert await conn.fetchval("SELECT count(*) FROM chat_messages") == 2
     assert not await db.enqueue_telegram_webhook_update(123, 456, '{"update_id":456}')
 
@@ -164,7 +164,7 @@ async def test_migrations_roll_back_failed_schema_and_version(migration_postgres
         await connection.execute("CREATE TABLE migration_probe (id INTEGER PRIMARY KEY)")
         await connection.execute("SELECT 1 / 0")
 
-    monkeypatch.setattr(db_migrations, "MIGRATIONS", (*migrations, (4, broken_migration)))
+    monkeypatch.setattr(db_migrations, "MIGRATIONS", (*migrations, (7, broken_migration)))
     with pytest.raises(asyncpg.DivisionByZeroError):
         await db_migrations.apply_migrations(conn)
 
@@ -172,7 +172,7 @@ async def test_migrations_roll_back_failed_schema_and_version(migration_postgres
     assert await conn.fetchval("SELECT to_regclass('eva_schema_migrations')") is None
     monkeypatch.setattr(db_migrations, "MIGRATIONS", migrations)
     await db_migrations.apply_migrations(conn)
-    assert await conn.fetchval("SELECT array_agg(version ORDER BY version) FROM eva_schema_migrations") == [1, 2, 3]
+    assert await conn.fetchval("SELECT array_agg(version ORDER BY version) FROM eva_schema_migrations") == [1, 2, 3, 4, 5, 6]
 
 
 @pytest.mark.asyncio
@@ -461,13 +461,44 @@ async def test_webhook_queue_is_scoped_to_bot_and_expires_after_48_hours(migrati
         WHERE bot_id = 10 AND update_id = 100;
     """)
     assert not await db.enqueue_telegram_webhook_update(10, 101, payload)
-    assert await db.take_telegram_webhook_update(10) == (100, '{"update_id":100}')
+    claim = await db.take_telegram_webhook_update(10)
+    assert (claim.update_id, claim.payload) == (100, '{"update_id":100}')
     assert await db.take_telegram_webhook_update(10) is None
     assert await db.cleanup_telegram_webhook_updates() == 1
     assert not await db.enqueue_telegram_webhook_update(20, 101, payload)
     assert not await db.enqueue_telegram_webhook_update(10, 100, '{"update_id":100}')
     assert await db.enqueue_telegram_webhook_update(10, 101, payload)
-    assert await db.take_telegram_webhook_update(20) == (101, payload)
+    claim = await db.take_telegram_webhook_update(20)
+    assert (claim.update_id, claim.payload) == (101, payload)
+
+
+@pytest.mark.asyncio
+async def test_webhook_queue_orders_upgraded_rows_and_skips_an_expired_claim(migration_postgres, monkeypatch):
+    conn = migration_postgres
+    with monkeypatch.context() as legacy:
+        legacy.setattr(db_migrations, "MIGRATIONS", db_migrations.MIGRATIONS[:3])
+        await db_migrations.apply_migrations(conn)
+
+    callback = '{"update_id":101,"callback_query":{"from":{"id":11}}}'
+    message = '{"update_id":102,"message":{"from":{"id":11}}}'
+    await conn.execute("""
+        INSERT INTO telegram_webhook_updates (bot_id, update_id, payload, received_at)
+        VALUES (10, 102, $1, now() - INTERVAL '1 second'), (10, 101, $2, now())
+    """, message, callback)
+    await db_migrations.apply_migrations(conn)
+
+    claim = await db.take_telegram_webhook_update(10)
+    assert (claim.update_id, claim.payload) == (101, callback)
+    assert await db.begin_telegram_webhook_update(10, claim)
+    assert await db.take_telegram_webhook_update(10) is None
+    await conn.execute("""
+        UPDATE telegram_webhook_updates SET processing_until = now() - INTERVAL '1 second'
+        WHERE bot_id = 10 AND update_id = 101
+    """)
+    claim = await db.take_telegram_webhook_update(10)
+    assert (claim.update_id, claim.payload) == (102, message)
+    assert not await db.enqueue_telegram_webhook_update(10, 101, callback, user_id=11)
+    assert await db.take_telegram_webhook_update(10) is None
 
 
 @pytest.mark.asyncio

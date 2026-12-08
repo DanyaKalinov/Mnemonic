@@ -164,10 +164,81 @@ async def _add_agent_chat_requests(conn: asyncpg.Connection) -> None:
     """)
 
 
+async def _order_telegram_webhook_updates(conn: asyncpg.Connection) -> None:
+    await conn.execute("""
+        ALTER TABLE telegram_webhook_updates
+            ADD COLUMN user_id BIGINT,
+            ADD COLUMN processing_until TIMESTAMPTZ;
+
+        UPDATE telegram_webhook_updates
+        SET user_id = COALESCE(
+            payload::jsonb #>> '{message,from,id}',
+            payload::jsonb #>> '{callback_query,from,id}'
+        )::bigint
+        WHERE payload IS NOT NULL;
+
+        CREATE INDEX telegram_webhook_unfinished_user_idx
+            ON telegram_webhook_updates (bot_id, user_id, update_id)
+            WHERE finished_at IS NULL AND user_id IS NOT NULL;
+    """)
+
+
+async def _recover_telegram_processing_and_delivery(conn: asyncpg.Connection) -> None:
+    await conn.execute("""
+        ALTER TABLE telegram_webhook_updates ADD COLUMN claim_token UUID;
+
+        CREATE TABLE agent_telegram_deliveries (
+            request_id BIGINT PRIMARY KEY REFERENCES agent_chat_requests (id) ON DELETE CASCADE,
+            owner_id BIGINT NOT NULL,
+            assistant_message_id BIGINT REFERENCES chat_messages (id) ON DELETE CASCADE,
+            text TEXT,
+            image_base64 TEXT,
+            status TEXT NOT NULL DEFAULT 'queued'
+                CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'unknown')),
+            next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '24 hours',
+            started_at TIMESTAMPTZ
+        );
+        CREATE INDEX agent_telegram_deliveries_due_idx
+            ON agent_telegram_deliveries (next_attempt_at, request_id) WHERE status = 'queued';
+        ALTER TABLE agent_telegram_deliveries ENABLE ROW LEVEL SECURITY;
+    """)
+
+
+async def _add_telegram_copy_deletion_queue(conn: asyncpg.Connection) -> None:
+    await conn.execute("""
+        ALTER TABLE chat_messages
+            ADD COLUMN tg_sent_at TIMESTAMPTZ,
+            ADD COLUMN tg_reply_message_id BIGINT,
+            ADD COLUMN tg_reply_sent_at TIMESTAMPTZ;
+
+        CREATE TABLE telegram_copy_deletions (
+            owner_id BIGINT NOT NULL,
+            message_id BIGINT NOT NULL,
+            next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (owner_id, message_id)
+        );
+        CREATE INDEX telegram_copy_deletions_due_idx
+            ON telegram_copy_deletions (next_attempt_at, owner_id, message_id);
+        ALTER TABLE telegram_copy_deletions ENABLE ROW LEVEL SECURITY;
+
+        CREATE TABLE telegram_delivery_cancellations (
+            request_id BIGINT PRIMARY KEY,
+            owner_id BIGINT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '48 hours'
+        );
+        ALTER TABLE telegram_delivery_cancellations ENABLE ROW LEVEL SECURITY;
+    """)
+
+
 MIGRATIONS = (
     (1, _create_initial_schema),
     (2, _add_telegram_webhook_queue),
     (3, _add_agent_chat_requests),
+    (4, _order_telegram_webhook_updates),
+    (5, _recover_telegram_processing_and_delivery),
+    (6, _add_telegram_copy_deletion_queue),
 )
 
 

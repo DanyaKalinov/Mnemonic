@@ -1,8 +1,12 @@
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.methods import SendMessage
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -10,9 +14,12 @@ import db
 import db_migrations
 import eva_engine
 import eva_ws
-from chat_state import ChatReply, create_chat_request
+from chat_state import (
+    ChatReply, cleanup_telegram_deliveries, create_chat_request, record_chat_reply, take_telegram_delivery,
+)
 from eva_engine import handle_chat_result, handle_confirm_request
 from eva_agent_registry import register_agent, unregister_agent, notify_app, notify_agent_reminder
+from telegram_delivery import dispatch_pending_telegram_replies
 from test_postgres_maintenance import migration_postgres, postgres
 
 
@@ -23,11 +30,11 @@ class FakeBot:
 
     async def send_message(self, chat_id, text, **kw):
         self.sent.append({"chat_id": chat_id, "text": text, "kw": kw})
-        return SimpleNamespace(message_id=100 + len(self.sent))
+        return SimpleNamespace(message_id=100 + len(self.sent), date=datetime.now(timezone.utc))
 
     async def send_photo(self, chat_id, photo, caption=None, **kw):
         self.sent.append({"chat_id": chat_id, "photo": photo, "caption": caption, "kw": kw})
-        return SimpleNamespace(message_id=100 + len(self.sent))
+        return SimpleNamespace(message_id=100 + len(self.sent), date=datetime.now(timezone.utc))
 
 
 @pytest.mark.asyncio
@@ -119,7 +126,8 @@ async def test_app_chat_result_without_reply_shows_notice_once(monkeypatch, kind
 
     assert [json.loads(payload) for payload in ws.sent] == [{"type": "chat_echo", "role": "system", "text": notice}]
     assert record_reply.await_count == 2
-    record_reply.assert_awaited_with(111, 424242, None)
+    shown_text = f"⚠️ {text}" if kind == "error" else text
+    record_reply.assert_awaited_with(111, 424242, None, telegram_text=shown_text, image_base64=None)
     assert bot.sent == []
 
 
@@ -133,10 +141,104 @@ async def test_chat_reply_is_not_sent_twice_after_telegram_timeout(migration_pos
 
     await handle_chat_result(bot, 111, result)
     await handle_chat_result(bot, 111, result)
+    await dispatch_pending_telegram_replies(bot)
 
     bot.send_message.assert_awaited_once()
+    assert await migration_postgres.fetchval(
+        "SELECT status FROM agent_telegram_deliveries WHERE request_id = $1", message_id,
+    ) == "unknown"
     history = await db.get_recent_chat_messages(111)
     assert [row["role"] for row in history] == (["user", "assistant"] if kind == "answer" else ["user"])
+
+
+@pytest.mark.asyncio
+async def test_worker_recovers_committed_reply_that_was_never_sent(migration_postgres):
+    await db_migrations.apply_migrations(migration_postgres)
+    request_id, _ = await create_chat_request(111, "telegram", "Привет", 33)
+    saved = await record_chat_reply(111, request_id, "Ответ", telegram_text="Ответ")
+    assert saved.telegram_queued
+
+    bot = FakeBot()
+    await dispatch_pending_telegram_replies(bot)
+    await dispatch_pending_telegram_replies(bot)
+
+    assert bot.sent == [{"chat_id": 111, "text": "Ответ", "kw": {}}]
+    bot.edit_message_reply_markup.assert_awaited_once()
+    row = await migration_postgres.fetchrow("""
+        SELECT delivery.status, delivery.text, reply.tg_message_id
+        FROM agent_telegram_deliveries AS delivery
+        JOIN chat_messages AS reply ON reply.id = delivery.assistant_message_id
+        WHERE delivery.request_id = $1
+    """, request_id)
+    assert tuple(row.values()) == ("sent", None, 101)
+
+
+@pytest.mark.asyncio
+async def test_reply_and_delivery_roll_back_together_when_enqueuing_fails(migration_postgres):
+    conn = migration_postgres
+    await db_migrations.apply_migrations(conn)
+    request_id, _ = await create_chat_request(111, "telegram", "Привет", 33)
+    await conn.execute("ALTER TABLE agent_telegram_deliveries ADD CHECK (text <> 'Сбой')")
+
+    with pytest.raises(asyncpg.CheckViolationError):
+        await record_chat_reply(111, request_id, "Ответ", telegram_text="Сбой")
+
+    history = await db.get_recent_chat_messages(111)
+    assert [row["role"] for row in history] == ["user"]
+    assert await take_telegram_delivery(request_id) is None
+    saved = await record_chat_reply(111, request_id, "Ответ", telegram_text="Ответ")
+    assert saved.telegram_queued
+
+
+@pytest.mark.asyncio
+async def test_worker_retries_rate_limited_reply_when_due(migration_postgres):
+    conn = migration_postgres
+    await db_migrations.apply_migrations(conn)
+    request_id, _ = await create_chat_request(111, "telegram", "Привет", 33)
+    bot = FakeBot()
+    bot.send_message = AsyncMock(side_effect=[
+        TelegramRetryAfter(method=SendMessage(chat_id=111, text="Ответ"), message="Flood", retry_after=7),
+        SimpleNamespace(message_id=101, date=await conn.fetchval("SELECT now()")),
+    ])
+    await handle_chat_result(bot, 111, {
+        "type": "chat_result", "message_id": request_id, "kind": "answer", "text": "Ответ",
+    })
+    await dispatch_pending_telegram_replies(bot)
+    bot.send_message.assert_awaited_once()
+    assert await conn.fetchval("""
+        SELECT status = 'queued' AND next_attempt_at = now() + INTERVAL '7 seconds'
+        FROM agent_telegram_deliveries WHERE request_id = $1
+    """, request_id)
+
+    await conn.execute("UPDATE agent_telegram_deliveries SET next_attempt_at = now() WHERE request_id = $1", request_id)
+    await dispatch_pending_telegram_replies(bot)
+    await dispatch_pending_telegram_replies(bot)
+    assert bot.send_message.await_count == 2
+    bot.edit_message_reply_markup.assert_awaited_once()
+    assert await conn.fetchval("SELECT status FROM agent_telegram_deliveries WHERE request_id = $1", request_id) == "sent"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_screenshot_is_not_resent_and_payload_is_erased(migration_postgres):
+    conn = migration_postgres
+    await db_migrations.apply_migrations(conn)
+    request_id, _ = await create_chat_request(111, "app", "Скриншот")
+    await record_chat_reply(111, request_id, "Готово", telegram_text="Готово", image_base64="aW1hZ2U=")
+    attempt = await take_telegram_delivery(request_id)
+    assert attempt.image_base64 == "aW1hZ2U="
+    await conn.execute("""
+        UPDATE agent_telegram_deliveries SET started_at = now() - INTERVAL '6 minutes' WHERE request_id = $1
+    """, request_id)
+
+    bot = FakeBot()
+    await cleanup_telegram_deliveries()
+    await dispatch_pending_telegram_replies(bot)
+
+    assert bot.sent == []
+    row = await conn.fetchrow(
+        "SELECT status, text, image_base64 FROM agent_telegram_deliveries WHERE request_id = $1", request_id,
+    )
+    assert tuple(row.values()) == ("unknown", None, None)
 
 
 @pytest.mark.asyncio

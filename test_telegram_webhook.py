@@ -6,12 +6,14 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.fsm.state import State
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import db
 import db_migrations
 import telegram_webhook
+from fsm_storage import PostgresStorage
 from telegram_webhook import TelegramWebhookHandler
 from test_postgres_maintenance import migration_postgres, postgres
 
@@ -115,13 +117,79 @@ async def test_duplicate_callback_during_handling_and_after_restart_only_toggles
 
 
 @pytest.mark.asyncio
+async def test_two_workers_preserve_user_event_order_without_blocking_other_users(migration_postgres):
+    await db_migrations.apply_migrations(migration_postgres)
+    entered, release, other_handled, text_handled = (asyncio.Event() for _ in range(4))
+    waiting_for_text = State("waiting_for_task_text", group_name="TestTasks")
+    seen_states = []
+
+    async def open_task_input(callback, state):
+        entered.set()
+        await release.wait()
+        await state.set_state(waiting_for_text)
+
+    async def record_text(message, raw_state):
+        if message.from_user.id == 22:
+            other_handled.set()
+        else:
+            seen_states.append(raw_state)
+            text_handled.set()
+
+    def message_update(update_id, user_id):
+        return {
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1,
+                "chat": {"id": user_id, "type": "private"},
+                "from": {"id": user_id, "is_bot": False, "first_name": "Test"},
+                "text": "Текст задачи",
+            },
+        }
+
+    first = Dispatcher(storage=PostgresStorage())
+    second = Dispatcher(storage=PostgresStorage())
+    for dispatcher in (first, second):
+        dispatcher.callback_query.register(open_task_input)
+        dispatcher.message.register(record_text)
+
+    callback = {
+        "update_id": 101,
+        "callback_query": {
+            **CALLBACK["callback_query"],
+            "data": "taskdash_add",
+            "message": message_update(100, 11)["message"],
+        },
+    }
+    async with webhook_client(first) as first_client:
+        response = await first_client.post("/webhook", json=callback, headers=SECRET_HEADER)
+        assert response.status == 200
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        async with webhook_client(second) as second_client:
+            try:
+                for payload in (message_update(102, 11), message_update(103, 22)):
+                    response = await second_client.post("/webhook", json=payload, headers=SECRET_HEADER)
+                    assert response.status == 200
+                await asyncio.wait_for(other_handled.wait(), timeout=2)
+                async with db.get_pool().acquire() as conn:
+                    assert await conn.fetchval(
+                        "SELECT started_at IS NULL FROM telegram_webhook_updates WHERE update_id = 102"
+                    )
+            finally:
+                release.set()
+            await asyncio.wait_for(text_handled.wait(), timeout=2)
+
+    assert seen_states == [waiting_for_text.state]
+
+
+@pytest.mark.asyncio
 async def test_database_failure_returns_503_and_later_delivery_is_processed(migration_postgres, monkeypatch):
     await db_migrations.apply_migrations(migration_postgres)
     attempts = AsyncMock(side_effect=[TimeoutError("База недоступна"), None])
 
-    async def enqueue(bot_id, update_id, body):
-        await attempts(bot_id, update_id, body)
-        return await db.enqueue_telegram_webhook_update(bot_id, update_id, body)
+    async def enqueue(bot_id, update_id, body, *, user_id):
+        await attempts(bot_id, update_id, body, user_id=user_id)
+        return await db.enqueue_telegram_webhook_update(bot_id, update_id, body, user_id=user_id)
 
     monkeypatch.setattr(telegram_webhook, "enqueue_telegram_webhook_update", enqueue)
     handled = asyncio.Event()
@@ -144,6 +212,7 @@ async def test_database_failure_returns_503_and_later_delivery_is_processed(migr
     for args in attempts.await_args_list:
         assert args.args[:2] == (123456, 101)
         assert json.loads(args.args[2]) == CALLBACK
+        assert args.kwargs == {"user_id": 11}
 
 
 @pytest.mark.asyncio
@@ -163,15 +232,23 @@ async def test_rejects_bad_secret_and_invalid_update_before_claim(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_restart_recovers_accepted_event_without_telegram_resending(migration_postgres):
+async def test_restart_recovers_reserved_event_without_telegram_resending(migration_postgres):
     conn = migration_postgres
     await db_migrations.apply_migrations(conn)
     async with webhook_client(Dispatcher(), start_queue=False) as initial:
         response = await initial.post("/webhook", json=CALLBACK, headers=SECRET_HEADER)
         assert response.status == 200
+    abandoned = await db.take_telegram_webhook_update(123456)
+    assert abandoned.update_id == 101
     row = await conn.fetchrow("SELECT payload, started_at FROM telegram_webhook_updates WHERE update_id = 101")
     assert json.loads(row["payload"]) == CALLBACK
     assert row["started_at"] is None
+    assert await db.take_telegram_webhook_update(123456) is None
+    await conn.execute("""
+        UPDATE telegram_webhook_updates SET processing_until = now() - INTERVAL '1 second'
+        WHERE update_id = 101
+    """)
+    assert not await db.begin_telegram_webhook_update(123456, abandoned)
 
     received = asyncio.Event()
     restarted = Dispatcher()
@@ -179,6 +256,8 @@ async def test_restart_recovers_accepted_event_without_telegram_resending(migrat
     @restarted.callback_query()
     async def on_callback(callback):
         assert callback.data == CALLBACK["callback_query"]["data"]
+        assert not await db.begin_telegram_webhook_update(123456, abandoned)
+        await db.finish_telegram_webhook_update(123456, abandoned, completed=False)
         received.set()
 
     async with webhook_client(restarted):
@@ -229,7 +308,11 @@ async def test_interrupted_handler_is_not_replayed_after_restart(migration_postg
         assert response.status == 200
         await asyncio.wait_for(new_event.wait(), timeout=2)
     assert received == ["callback-2"]
-    row = await conn.fetchrow("SELECT payload, started_at, finished_at FROM telegram_webhook_updates WHERE update_id = 101")
+    row = await conn.fetchrow("""
+        SELECT payload, started_at, finished_at, processing_until
+        FROM telegram_webhook_updates WHERE update_id = 101
+    """)
     assert row["payload"] is None
     assert row["started_at"] is not None
     assert row["finished_at"] is None
+    assert row["processing_until"] is None

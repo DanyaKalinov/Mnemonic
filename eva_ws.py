@@ -22,8 +22,8 @@ WebSocket-мост между сервером (Ева) и desktop-агенто�
    включая обязательное подтверждение в Telegram для разрушительных
    действий, даже если распознанный голос попросил об этом напрямую.
 6. Окно приложения может удалить реплику диалога: {"type": "delete_message", "id": ...}.
-   Сервер удаляет запись из chat_messages (только у этого владельца), убирает
-   её копию из чата Telegram и отвечает {"type": "chat_deleted", "ids": [...]}.
+   Сервер удаляет запись владельца, ставит её копию Telegram в очередь на удаление
+   и отвечает {"type": "chat_deleted", "ids": [...]}.
 """
 import base64
 import json
@@ -36,12 +36,13 @@ from aiohttp import web, WSMsgType
 from config import EVA_AGENT_SECRET
 from db import (
     get_pending_eva_commands, update_eva_command_status, get_eva_command, can_use_eva,
-    get_chat_messages_with_ids, delete_chat_messages,
+    get_chat_messages_with_ids, delete_dialog_data,
 )
 from eva_agent_registry import (
     register_agent, unregister_agent, push_command_to_agents, get_owner_id_for_agent,
-    send_to_user_agent,
+    notify_app, send_to_user_agent,
 )
+from telegram_copy_deletion import describe_copy_deletion
 
 # Сколько последних реплик диалога показывать в окне приложения при подключении
 CHAT_HISTORY_WINDOW_LIMIT = 100
@@ -103,29 +104,26 @@ async def _send_chat_history(ws: web.WebSocketResponse, owner_id: int) -> None:
         print(f"⚠️ Не удалось отправить историю диалога агенту: {e}", flush=True)
 
 
-async def _handle_delete_message_request(data: dict, bot: Bot, agent_id: str) -> None:
+async def _handle_delete_message_request(data: dict, agent_id: str) -> None:
     """Окно приложения просит удалить реплику диалога по id."""
     owner_id = get_owner_id_for_agent(agent_id)
     msg_id = data.get("id")
-    if owner_id is None or not isinstance(msg_id, int) or isinstance(msg_id, bool):
+    if owner_id is None or type(msg_id) is not int or not 0 < msg_id < 2**63:
         return
 
     try:
         # Удаляем только реплику этого владельца (проверка user_id внутри функции)
-        tg_ids = await delete_chat_messages(owner_id, [msg_id])
+        result = await delete_dialog_data(owner_id, [msg_id])
     except Exception as e:
         print(f"⚠️ Не удалось удалить реплику {msg_id}: {e}", flush=True)
+        await notify_app(owner_id, "system", "⚠️ Не удалось удалить реплику. Попробуй ещё раз.")
         return
-
-    # Копию сообщения в чате Telegram тоже убираем (если оно было и не старше 48 часов)
-    for tg_id in tg_ids:
-        try:
-            await bot.delete_message(owner_id, tg_id)
-        except Exception:
-            pass
 
     # Подтверждаем окну(ам): пусть уберут реплику у себя
     await send_to_user_agent(owner_id, {"type": "chat_deleted", "ids": [msg_id]})
+    notice = describe_copy_deletion(result)
+    if notice:
+        await notify_app(owner_id, "system", notice)
 
 
 async def _handle_agent_message(
@@ -155,7 +153,7 @@ async def _handle_agent_message(
         from eva_engine import handle_cloud_action
         await handle_cloud_action(ws, agent_id, data)
     elif msg_type == "delete_message":
-        await _handle_delete_message_request(data, bot, agent_id)
+        await _handle_delete_message_request(data, agent_id)
     elif msg_type == "chat":
         from eva_engine import CHAT_REQUEST_ERROR, prepare_chat_for_agent
 

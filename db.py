@@ -1,9 +1,10 @@
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from typing import Any, Optional
+from uuid import UUID, uuid4
 
 import asyncpg
 from pgvector.asyncpg import register_vector
@@ -741,43 +742,91 @@ class ChatDeletion:
     message_ids: list[int]
     telegram_ids: list[int]
     memories_deleted: int
+    unavailable_telegram_copies: list[int] = field(default_factory=list)
 
 
-async def delete_dialog_data(user_id: int, ids: Optional[list[int]] = None) -> ChatDeletion:
-    """Удаляет выбранные реплики и их память. Без списка стирает и всю память."""
+async def delete_dialog_data(
+    user_id: int, ids: Optional[list[int]] = None, *,
+    callback_copy: tuple[int, int, datetime] | None = None,
+    keep_telegram_id: int | None = None,
+) -> ChatDeletion:
+    """Удаляет историю и память, сохраняя задания для известных копий Telegram."""
+    callback_row_id, callback_message_id, callback_date = callback_copy or (None, None, None)
     async with get_pool().acquire() as conn:
         result = await conn.fetchrow(
             """
             WITH deleted_messages AS (
                 DELETE FROM chat_messages
                 WHERE user_id = $1 AND ($2::bigint[] IS NULL OR id = ANY($2))
-                RETURNING id, memory_id, tg_chat_id, tg_message_id, created_at
+                RETURNING id, role, memory_id, tg_chat_id, tg_message_id, created_at,
+                    tg_sent_at, tg_reply_message_id, tg_reply_sent_at
             ), deleted_memories AS (
                 DELETE FROM memories
                 WHERE user_id = $1
                   AND ($2::bigint[] IS NULL OR id IN (SELECT memory_id FROM deleted_messages))
                 RETURNING id
+            ), candidates AS (
+                SELECT tg_message_id AS message_id, COALESCE(tg_sent_at, created_at) AS sent_at
+                FROM deleted_messages WHERE tg_chat_id = $1 AND tg_message_id IS NOT NULL
+                UNION ALL
+                SELECT tg_reply_message_id, tg_reply_sent_at
+                FROM deleted_messages WHERE tg_reply_message_id IS NOT NULL
+                UNION ALL
+                SELECT $4::bigint, $5::timestamptz
+                FROM deleted_messages WHERE id = $3 AND role = 'assistant'
+            ), eligible AS (
+                SELECT message_id, max(sent_at) + INTERVAL '48 hours' AS expires_at
+                FROM candidates
+                WHERE sent_at > now() - INTERVAL '48 hours'
+                    AND message_id > 0 AND message_id IS DISTINCT FROM $6::bigint
+                GROUP BY message_id
+            ), queued AS (
+                INSERT INTO telegram_copy_deletions (owner_id, message_id, expires_at)
+                SELECT $1, message_id, expires_at FROM eligible
+                ON CONFLICT (owner_id, message_id) DO NOTHING
+            ), cancelled_deliveries AS (
+                INSERT INTO telegram_delivery_cancellations (request_id, owner_id)
+                SELECT delivery.request_id, delivery.owner_id
+                FROM agent_telegram_deliveries AS delivery
+                JOIN agent_chat_requests AS request ON request.id = delivery.request_id
+                WHERE delivery.owner_id = $1 AND delivery.status IN ('queued', 'sending')
+                    AND (
+                        request.user_message_id IN (SELECT id FROM deleted_messages)
+                        OR delivery.assistant_message_id IN (SELECT id FROM deleted_messages)
+                    )
+                ON CONFLICT (request_id) DO NOTHING
             )
             SELECT
                 ARRAY(SELECT id FROM deleted_messages ORDER BY id) AS message_ids,
+                ARRAY(SELECT message_id FROM eligible ORDER BY message_id) AS telegram_ids,
                 ARRAY(
-                    SELECT DISTINCT tg_message_id
-                    FROM deleted_messages
-                    WHERE tg_chat_id = $1 AND tg_message_id IS NOT NULL
-                      AND created_at > now() - INTERVAL '48 hours'
-                    ORDER BY tg_message_id
-                ) AS telegram_ids,
+                    SELECT id FROM deleted_messages WHERE
+                        (
+                            tg_message_id IS NOT NULL AND (
+                                tg_chat_id IS NULL OR (
+                                    tg_chat_id = $1
+                                    AND COALESCE(tg_sent_at, created_at) <= now() - INTERVAL '48 hours'
+                                )
+                            ) AND NOT (
+                                id IS NOT DISTINCT FROM $3 AND role = 'assistant'
+                                AND $5 > now() - INTERVAL '48 hours'
+                            )
+                        ) OR tg_reply_sent_at <= now() - INTERVAL '48 hours'
+                        OR (id IS NOT DISTINCT FROM $3 AND role = 'assistant'
+                            AND $5 <= now() - INTERVAL '48 hours')
+                    ORDER BY id
+                ) AS unavailable_telegram_copies,
                 (SELECT count(*) FROM deleted_memories) AS memories_deleted
             """,
-            user_id, ids,
+            user_id, ids, callback_row_id, callback_message_id, callback_date, keep_telegram_id,
         )
     return ChatDeletion(
-        result["message_ids"], result["telegram_ids"], result["memories_deleted"]
+        result["message_ids"], result["telegram_ids"], result["memories_deleted"], result["unavailable_telegram_copies"]
     )
 
 
 async def delete_chat_messages(user_id: int, ids: list[int]) -> list[int]:
-    """Совместимый ответ для агента. Возвращает удаляемые сообщения личного чата."""
+    """Удаляет реплики и возвращает ID копий, поставленных в очередь."""
     if not ids:
         return []
     return (await delete_dialog_data(user_id, ids)).telegram_ids
@@ -849,50 +898,105 @@ async def fsm_set_data(state_key: str, data: dict) -> None:
 
 # ----- Повторная доставка вебхука Telegram -----
 TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS = 48
+TELEGRAM_WEBHOOK_PROCESSING_SECONDS = 300
 
 
-async def enqueue_telegram_webhook_update(bot_id: int, update_id: int, payload: str) -> bool:
+async def enqueue_telegram_webhook_update(
+    bot_id: int, update_id: int, payload: str, *, user_id: int | None = None,
+) -> bool:
     """Записывает тело события. Повторная доставка оставляет исходную запись."""
     async with get_pool().acquire() as conn:
         inserted = await conn.fetchval("""
-            INSERT INTO telegram_webhook_updates (bot_id, update_id, payload)
-            VALUES ($1, $2, $3)
+            INSERT INTO telegram_webhook_updates (bot_id, update_id, payload, user_id)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT (bot_id, update_id) DO NOTHING
             RETURNING TRUE
-        """, bot_id, update_id, payload)
+        """, bot_id, update_id, payload, user_id)
     return inserted is True
 
 
-async def take_telegram_webhook_update(bot_id: int) -> Optional[tuple[int, str]]:
-    """Забирает ожидающее событие и убирает его тело из очереди до вызова обработчика."""
+@dataclass(frozen=True)
+class TelegramWebhookClaim:
+    update_id: int
+    payload: str
+    token: UUID
+
+
+async def take_telegram_webhook_update(bot_id: int) -> TelegramWebhookClaim | None:
+    """Резервирует ожидающее событие, сохраняя тело до начала обработки."""
+    token = uuid4()
     async with get_pool().acquire() as conn:
-        row = await conn.fetchrow("""
-            WITH pending AS (
-                SELECT update_id, payload
-                FROM telegram_webhook_updates
-                WHERE bot_id = $1 AND payload IS NOT NULL
-                    AND received_at >= now() - make_interval(hours => $2)
-                ORDER BY received_at, update_id
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
+        async with conn.transaction():
+            # После ожидания блокировки выдача должна увидеть записи предыдущего воркера.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('eva.telegram.queue'), hashint8($1::bigint))",
+                bot_id,
             )
-            UPDATE telegram_webhook_updates AS event
-            SET payload = NULL, started_at = now()
-            FROM pending
-            WHERE event.bot_id = $1 AND event.update_id = pending.update_id
-            RETURNING event.update_id, pending.payload
-        """, bot_id, TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS)
+            row = await conn.fetchrow("""
+                WITH pending AS (
+                    SELECT queued.update_id, queued.payload
+                    FROM telegram_webhook_updates AS queued
+                    WHERE queued.bot_id = $1 AND queued.payload IS NOT NULL AND queued.started_at IS NULL
+                        AND queued.received_at >= now() - make_interval(hours => $2)
+                        AND (queued.processing_until IS NULL OR queued.processing_until <= now())
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM telegram_webhook_updates AS unfinished
+                            WHERE unfinished.bot_id = queued.bot_id
+                                AND unfinished.user_id = queued.user_id
+                                AND unfinished.finished_at IS NULL
+                                AND (
+                                    unfinished.processing_until > now()
+                                    OR (
+                                        unfinished.payload IS NOT NULL
+                                        AND unfinished.update_id < queued.update_id
+                                        AND unfinished.received_at >= now() - make_interval(hours => $2)
+                                    )
+                                )
+                        )
+                    ORDER BY queued.received_at, queued.update_id
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE telegram_webhook_updates AS event
+                SET claim_token = $4, processing_until = now() + make_interval(secs => $3)
+                FROM pending
+                WHERE event.bot_id = $1 AND event.update_id = pending.update_id
+                RETURNING event.update_id, pending.payload
+            """, bot_id, TELEGRAM_WEBHOOK_UPDATE_KEEP_HOURS, TELEGRAM_WEBHOOK_PROCESSING_SECONDS, token)
     if row is None:
         return None
-    return row["update_id"], row["payload"]
+    return TelegramWebhookClaim(row["update_id"], row["payload"], token)
 
 
-async def finish_telegram_webhook_update(bot_id: int, update_id: int) -> None:
+async def begin_telegram_webhook_update(bot_id: int, claim: TelegramWebhookClaim) -> bool:
+    """Начинает обработку, только если резервирование ещё принадлежит этому работнику."""
+    async with get_pool().acquire() as conn:
+        started = await conn.fetchval("""
+            UPDATE telegram_webhook_updates
+            SET started_at = now(), payload = NULL
+            WHERE bot_id = $1 AND update_id = $2 AND claim_token = $3
+                AND started_at IS NULL AND processing_until > now()
+            RETURNING TRUE
+        """, bot_id, claim.update_id, claim.token)
+    return started is True
+
+
+async def finish_telegram_webhook_update(
+    bot_id: int, claim: TelegramWebhookClaim, *, completed: bool, retry_delay_seconds: int = 0,
+) -> None:
+    """Снимает своё резервирование и сохраняет незапущенное событие при отмене."""
     async with get_pool().acquire() as conn:
         await conn.execute("""
-            UPDATE telegram_webhook_updates SET finished_at = now()
-            WHERE bot_id = $1 AND update_id = $2 AND started_at IS NOT NULL AND finished_at IS NULL
-        """, bot_id, update_id)
+            UPDATE telegram_webhook_updates
+            SET finished_at = CASE WHEN $4 THEN now() END,
+                payload = CASE WHEN $4 THEN NULL ELSE payload END,
+                processing_until = CASE
+                    WHEN NOT $4 AND started_at IS NULL THEN now() + make_interval(secs => $5)
+                END,
+                claim_token = NULL
+            WHERE bot_id = $1 AND update_id = $2 AND claim_token = $3
+        """, bot_id, claim.update_id, claim.token, completed, retry_delay_seconds)
 
 
 async def cleanup_telegram_webhook_updates() -> int:
